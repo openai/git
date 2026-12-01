@@ -912,6 +912,62 @@ test_expect_success 'file:// --negotiate-only' '
 	test_grep "$COMMON" out
 '
 
+pack_offset () {
+	git verify-pack -v "$1" | awk -v oid="$2" '$1 == oid { print $5 }'
+}
+
+deep_pack_access_between_rounds () {
+	awk -v offset="$2" '
+		/fetch< NAK/ { after_nak=1; next }
+		after_nak && /fetch> command=fetch/ { exit }
+		after_nak && $NF == offset { print }
+	' "$1"
+}
+
+test_expect_success 'negotiate-only does not search history after a NAK before any ACK' '
+	git init guard-server &&
+	test_commit_bulk -C guard-server --id=trunk 100 &&
+	git clone --no-local guard-server guard-client &&
+	base=$(git -C guard-client rev-parse HEAD) &&
+	deep=$(git -C guard-client rev-parse HEAD~64) &&
+	idx=$(echo guard-client/.git/objects/pack/*.idx) &&
+	offset=$(pack_offset "$idx" "$deep") &&
+	test -n "$offset" &&
+	test_commit_bulk -C guard-client --id=private 16 &&
+	test_when_finished "rm -f guard.trace guard.acks guard.deep" &&
+	GIT_TRACE_PACKET="$PWD/guard.trace" \
+	GIT_TRACE_PACK_ACCESS="$PWD/guard.trace" \
+		git -C guard-client -c protocol.version=2 \
+		-c core.commitGraph=false -c fetch.negotiationAlgorithm=consecutive \
+		fetch --negotiate-only --negotiation-restrict=HEAD \
+		"file://$PWD/guard-server" >guard.acks &&
+	test_grep "fetch< NAK" guard.trace &&
+	test_grep "fetch< ACK $base" guard.trace &&
+	deep_pack_access_between_rounds guard.trace "$offset" >guard.deep &&
+	test_must_be_empty guard.deep &&
+	test_grep "$base" guard.acks
+'
+
+test_expect_success 'negotiate-only stops after an include-only NAK without a commit restriction' '
+	setup_negotiate_only include-server "file://$PWD/include-server" &&
+	test_when_finished "rm -f include.trace include.acks include.rounds" &&
+	blob=$(git -C client rev-parse HEAD:three.t) &&
+	git -C client tag -a -m blob blob-tag "$blob" &&
+	for restrict in missing-ref "$blob" blob-tag
+	do
+		rm -f include.trace &&
+		GIT_TRACE_PACKET="$PWD/include.trace" \
+			git -C client -c protocol.version=2 fetch --negotiate-only \
+			--negotiation-restrict="$restrict" --negotiation-include=HEAD \
+			origin >include.acks &&
+		test_must_be_empty include.acks &&
+		test_grep "fetch< NAK" include.trace &&
+		grep -c "fetch> command=fetch" include.trace >include.rounds &&
+		echo 1 >expect &&
+		test_cmp expect include.rounds || return 1
+	done
+'
+
 test_expect_success 'file:// --negotiate-only with protocol v0' '
 	SERVER="server" &&
 	URI="file://$(pwd)/server" &&

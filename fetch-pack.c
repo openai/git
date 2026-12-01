@@ -2207,8 +2207,14 @@ cleanup:
 static int add_to_object_array(const struct object_id *oid, void *data)
 {
 	struct object_array *a = data;
+	struct object *object = lookup_object(the_repository, oid);
+	struct object *target;
 
-	add_object_array(lookup_object(the_repository, oid), "", a);
+	if (!object)
+		return 0;
+	target = deref_tag(the_repository, object, "a negotiation tip", 0);
+	if (target && target->type == OBJ_COMMIT)
+		add_object_array(object, "", a);
 	return 0;
 }
 
@@ -2312,9 +2318,12 @@ void negotiate_using_fetch(const struct oid_array *negotiation_restrict_tips,
 			die(_("unexpected 'ready' from remote"));
 		else
 			do_check_stateless_delimiter(stateless_rpc, &reader);
-		if (can_all_from_reach_with_flag(the_repository, &nt_object_array,
-						 COMMON, REACH_SCRATCH, 0,
-						 min_generation))
+		/* Before the first ACK, no commit can have the COMMON flag. */
+		if (!nt_object_array.nr ||
+		    (seen_ack &&
+		     can_all_from_reach_with_flag(the_repository, &nt_object_array,
+						  COMMON, REACH_SCRATCH, 0,
+						  min_generation)))
 			last_iteration = 1;
 		trace2_region_leave_printf("negotiation", "round",
 					   the_repository, "%d",
