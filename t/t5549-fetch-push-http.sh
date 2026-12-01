@@ -162,6 +162,111 @@ test_expect_success 'deletion with a saved include does not start negotiation' '
 	test_must_fail git -C "$SERVER" show-ref --verify refs/heads/to-delete
 '
 
+test_expect_success 'negotiation is skipped when no pack can be sent' '
+	setup_client_and_server &&
+	git -C client push "$SERVER" first_commit:refs/heads/to-delete \
+		first_commit:refs/heads/up-to-date &&
+	test_when_finished "rm -f delete-restrict.trace dry-run.trace up-to-date.trace" &&
+	GIT_TRACE2_EVENT="$PWD/delete-restrict.trace" git -C client \
+		push --negotiation-restrict=HEAD "$SERVER" :refs/heads/to-delete &&
+	GIT_TRACE2_EVENT="$PWD/dry-run.trace" git -C client \
+		push --dry-run --negotiation-include=first_commit \
+		"$SERVER" HEAD:refs/heads/dry-run &&
+	GIT_TRACE2_EVENT="$PWD/up-to-date.trace" git -C client \
+		push --negotiation-include=first_commit \
+		"$SERVER" first_commit:refs/heads/up-to-date &&
+	for trace in delete-restrict.trace dry-run.trace up-to-date.trace
+	do
+		test_grep ! "negotiate-only" "$trace" || return 1
+	done
+'
+
+test_expect_success 'an explicit push hint does not change hook configuration' '
+	setup_client_and_server &&
+	write_script client/.git/hooks/pre-push <<-\EOF &&
+	test "$(git config --get push.negotiate)" = false
+	EOF
+	git -C client -c protocol.version=2 -c push.negotiate=false \
+		push --negotiation-include=first_commit \
+		"$URI" HEAD:refs/heads/hook-topic
+'
+
+test_expect_success 'direct send-pack hints enable negotiation' '
+	setup_client_and_server &&
+	test_when_finished "rm -f direct-send-pack.trace" &&
+	GIT_TRACE2_EVENT="$PWD/direct-send-pack.trace" git -C client \
+		-c protocol.version=2 -c push.negotiate=false \
+		send-pack --negotiation-include=first_commit \
+		"$SERVER" HEAD:refs/heads/direct-topic &&
+	test_grep "negotiate-only" direct-send-pack.trace
+'
+
+test_expect_success 'explicit invalid push hints fail before sending updates' '
+	setup_session_push &&
+	test_when_finished "rm -f invalid-hint.err" &&
+	for kind in restrict include
+	do
+		test_must_fail git -C client -c protocol.version=2 \
+			push --negotiation-$kind=missing-ref origin \
+			HEAD:refs/heads/invalid-$kind 2>invalid-hint.err &&
+		test_grep "does not name a revision" invalid-hint.err &&
+		test_must_fail git -C "$SERVER" show-ref --verify \
+			refs/heads/invalid-$kind || return 1
+	done
+'
+
+test_expect_success 'invalid saved push hints warn and fall back' '
+	setup_session_push &&
+	git -C client config remote.origin.negotiationInclude missing-ref &&
+	test_when_finished "rm -f saved-hint.err" &&
+	git -C client -c protocol.version=2 -c push.negotiate=true \
+		push origin HEAD:refs/heads/saved-fallback 2>saved-hint.err &&
+	test_grep "ignoring invalid saved push negotiation include" saved-hint.err &&
+	git -C "$SERVER" show-ref --verify refs/heads/saved-fallback
+'
+
+test_expect_success 'invalid saved hints do not become fatal when the other list is explicit' '
+	setup_session_push &&
+	test_when_finished "rm -f mixed-hint.err mixed-restrict.trace mixed-restrict.children" &&
+	git -C client config remote.origin.negotiationInclude missing-ref &&
+	git -C client -c protocol.version=2 \
+		push --negotiation-restrict=HEAD origin \
+		HEAD:refs/heads/mixed-include 2>mixed-hint.err &&
+	test_grep "ignoring invalid saved push negotiation include" mixed-hint.err &&
+	git -C client config --unset remote.origin.negotiationInclude &&
+	git -C client config remote.origin.negotiationRestrict missing-ref &&
+	GIT_TRACE2_EVENT="$PWD/mixed-restrict.trace" git -C client -c protocol.version=2 \
+		push --negotiation-include=first_commit origin \
+		HEAD:refs/heads/mixed-restrict 2>mixed-hint.err &&
+	test_grep "invalid saved push negotiation restriction; skipping negotiation" mixed-hint.err &&
+	grep "child_start.*fetch.*negotiate-only" mixed-restrict.trace \
+		>mixed-restrict.children &&
+	test_line_count = 1 mixed-restrict.children &&
+	git -C "$SERVER" show-ref --verify refs/heads/mixed-include &&
+	git -C "$SERVER" show-ref --verify refs/heads/mixed-restrict
+'
+
+test_expect_success 'an invalid saved restriction cannot hide an invalid explicit include' '
+	setup_session_push &&
+	git -C client config remote.origin.negotiationRestrict missing-saved &&
+	test_when_finished "rm -f mixed-invalid.err" &&
+	test_must_fail git -C client -c protocol.version=2 \
+		push --negotiation-include=missing-explicit origin \
+		HEAD:refs/heads/mixed-invalid 2>mixed-invalid.err &&
+	test_grep "missing-explicit does not name a revision" mixed-invalid.err &&
+	test_must_fail git -C "$SERVER" show-ref --verify refs/heads/mixed-invalid
+'
+
+test_expect_success 'direct send-pack rejects invalid explicit hints' '
+	setup_client_and_server &&
+	test_when_finished "rm -f direct-hint.err" &&
+	test_must_fail git -C client -c protocol.version=2 \
+		send-pack --negotiation-restrict=missing-ref "$SERVER" \
+		HEAD:refs/heads/invalid-direct 2>direct-hint.err &&
+	test_grep "does not name a revision" direct-hint.err &&
+	test_must_fail git -C "$SERVER" show-ref --verify refs/heads/invalid-direct
+'
+
 test_expect_success 'push with negotiation proceeds anyway even if negotiation fails' '
 	setup_client_and_server &&
 

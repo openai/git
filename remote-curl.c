@@ -57,6 +57,7 @@ struct options {
 		refetch : 1,
 		atomic : 1,
 		object_format : 1,
+		negotiation_hints_explicit : 2,
 		force_if_includes : 1;
 	const struct git_hash_algo *hash_algo;
 };
@@ -202,6 +203,12 @@ static int set_option(const char *name, size_t namelen, const char *value)
 		else
 			return -1;
 		return 0;
+	} else if (namelen == strlen("negotiation-hints-explicit") &&
+		   !strncmp(name, "negotiation-hints-explicit", namelen)) {
+		if (value[0] < '0' || value[0] > '3' || value[1])
+			return -1;
+		options.negotiation_hints_explicit = value[0] - '0';
+		return 0;
 	} else if (namelen == strlen("negotiation-restrict") &&
 		   !strncmp(name, "negotiation-restrict", namelen)) {
 		return append_quoted_option(&options.negotiation_restrict, value);
@@ -209,15 +216,8 @@ static int set_option(const char *name, size_t namelen, const char *value)
 		   !strncmp(name, "negotiation-include", namelen)) {
 		return append_quoted_option(&options.negotiation_include, value);
 	} else if (!strncmp(name, "push-option", namelen)) {
-		if (*value != '"')
-			string_list_append(&options.push_options, value);
-		else {
-			struct strbuf unquoted = STRBUF_INIT;
-			if (unquote_c_style(&unquoted, value, NULL) < 0)
-				die(_("invalid quoting in push-option value: '%s'"), value);
-			string_list_append_nodup(&options.push_options,
-						 strbuf_detach(&unquoted, NULL));
-		}
+		if (append_quoted_option(&options.push_options, value) < 0)
+			die(_("invalid quoting in push-option value: '%s'"), value);
 		return 0;
 	} else if (!strncmp(name, "family", namelen)) {
 		if (!strcmp(value, "ipv4"))
@@ -1419,6 +1419,9 @@ static int push_git(struct discovery *heads, const char **specs)
 	for (i = 0; i < options.negotiation_include.nr; i++)
 		strvec_pushf(&args, "--negotiation-include=%s",
 			     options.negotiation_include.items[i].string);
+	if (options.negotiation_restrict.nr || options.negotiation_include.nr)
+		strvec_pushf(&args, "--negotiation-hints-explicit=%u",
+			     (unsigned int)options.negotiation_hints_explicit);
 	strvec_push(&args, options.progress ? "--progress" : "--no-progress");
 	for_each_string_list_item(cas_option, &cas_options)
 		strvec_push(&args, cas_option->string);

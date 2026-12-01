@@ -239,6 +239,12 @@ linkgit:git-receive-pack[1] for the details on the receiving end.
 Both options enable push negotiation, even if `push.negotiate` is `false`.
 Each command-line list replaces the corresponding remote configuration list.
 The arguments can be commit hashes, ref names, or ref-name globs.
+Git resolves annotated tags to commits. If negotiation is needed, an invalid
+explicit hint stops the push. Negotiation accepts at most 4,096 restriction
+tips. It stops after at most 4,096 HAVEs or 16,384 combined queue and parent
+operations. Each queue insertion, removal, comparison, and parent check
+counts as one operation;
+the push can continue with the common commits found before that limit.
 
 `--receive-pack=<git-receive-pack>`::
 `--exec=<git-receive-pack>`::

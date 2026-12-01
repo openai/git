@@ -10,6 +10,7 @@
 #include "run-command.h"
 #include "remote.h"
 #include "connect.h"
+#include "fetch-negotiator.h"
 #include "send-pack.h"
 #include "transport.h"
 #include "version.h"
@@ -399,53 +400,43 @@ static void reject_invalid_nonce(const char *nonce, int len)
 	}
 }
 
-static void get_commons_through_negotiation(struct repository *r,
-					    const char *url,
-					    const struct string_list *negotiation_include,
-					    const struct string_list *negotiation_restrict,
+static int get_commons_through_negotiation(struct repository *r,
+					    const struct send_pack_args *args,
 					    const struct ref *remote_refs,
 					    struct oid_array *commons)
 {
 	struct child_process child = CHILD_PROCESS_INIT;
 	const struct ref *ref;
 	int len = r->hash_algo->hexsz + 1; /* hash + NL */
-	int nr_negotiation = 0;
+	int status;
 
 	child.git_cmd = 1;
 	child.no_stdin = 1;
 	child.out = -1;
 	strvec_pushl(&child.args, "fetch", "--negotiate-only", NULL);
 
-	if (negotiation_restrict && negotiation_restrict->nr) {
+	if (args->negotiation_restrict && args->negotiation_restrict->nr) {
 		struct string_list_item *item;
-		for_each_string_list_item(item, negotiation_restrict)
+		for_each_string_list_item(item, args->negotiation_restrict)
 			strvec_pushf(&child.args, "--negotiation-restrict=%s",
 				     item->string);
-		nr_negotiation = negotiation_restrict->nr;
 	} else {
 		for (ref = remote_refs; ref; ref = ref->next) {
-			if (!is_null_oid(&ref->new_oid)) {
+			if (!ref->deletion && !check_to_send_update(ref, args)) {
 				strvec_pushf(&child.args, "--negotiation-restrict=%s",
 					     oid_to_hex(&ref->new_oid));
-				nr_negotiation++;
 			}
 		}
 	}
 
-	/* An include alone cannot supply the required negotiation root. */
-	if (!nr_negotiation) {
-		child_process_clear(&child);
-		return;
-	}
-
-	if (negotiation_include && negotiation_include->nr) {
+	if (args->negotiation_include && args->negotiation_include->nr) {
 		struct string_list_item *item;
-		for_each_string_list_item(item, negotiation_include)
+		for_each_string_list_item(item, args->negotiation_include)
 			strvec_pushf(&child.args, "--negotiation-include=%s",
 				     item->string);
 	}
 
-	strvec_push(&child.args, url);
+	strvec_push(&child.args, args->url);
 
 	if (start_command(&child))
 		die(_("send-pack: unable to fork off fetch subprocess"));
@@ -465,13 +456,35 @@ static void get_commons_through_negotiation(struct repository *r,
 		oid_array_append(commons, &oid);
 	} while (1);
 
-	if (finish_command(&child)) {
+	status = finish_command(&child);
+	if ((status == FETCH_NEGOTIATION_INVALID_RESTRICT &&
+	     (args->negotiation_hints_explicit & PUSH_NEGOTIATION_RESTRICT_EXPLICIT)) ||
+	    (status == FETCH_NEGOTIATION_INVALID_INCLUDE &&
+	     (args->negotiation_hints_explicit & PUSH_NEGOTIATION_INCLUDE_EXPLICIT)))
+		return error(_("invalid explicit push negotiation hint"));
+	if (status == FETCH_NEGOTIATION_INVALID_RESTRICT &&
+	    args->negotiation_restrict && args->negotiation_restrict->nr) {
+		warning(_("invalid saved push negotiation restriction; skipping negotiation"));
+		oid_array_clear(commons);
+		return 0;
+	}
+	if (status == FETCH_NEGOTIATION_INVALID_INCLUDE &&
+	    args->negotiation_include && args->negotiation_include->nr) {
+		struct send_pack_args retry = *args;
+
+		warning(_("ignoring invalid saved push negotiation include"));
+		retry.negotiation_include = NULL;
+		oid_array_clear(commons);
+		return get_commons_through_negotiation(r, &retry, remote_refs, commons);
+	}
+	if (status) {
 		/*
 		 * The information that push negotiation provides is useful but
 		 * not mandatory.
 		 */
 		warning(_("push negotiation failed; proceeding anyway with push"));
 	}
+	return 0;
 }
 
 int send_pack(struct repository *r,
@@ -493,7 +506,6 @@ int send_pack(struct repository *r,
 	int quiet_supported = 0;
 	int agent_supported = 0;
 	int advertise_sid = 0;
-	int push_negotiate = 0;
 	int use_atomic = 0;
 	int atomic_supported = 0;
 	int use_push_options = 0;
@@ -511,16 +523,6 @@ int send_pack(struct repository *r,
 			"Perhaps you should specify a branch.\n");
 		ret = 0;
 		goto out;
-	}
-
-	repo_config_get_bool(r, "push.negotiate", &push_negotiate);
-	if (push_negotiate) {
-		trace2_region_enter("send_pack", "push_negotiate", r);
-		get_commons_through_negotiation(r, args->url,
-					       args->negotiation_include,
-					       args->negotiation_restrict,
-					       remote_refs, &commons);
-		trace2_region_leave("send_pack", "push_negotiate", r);
 	}
 
 	if (!repo_config_get_bool(r, "push.usebitmaps", &use_bitmaps))
@@ -642,6 +644,16 @@ int send_pack(struct repository *r,
 			ref->status = REF_STATUS_OK;
 		else
 			ref->status = REF_STATUS_EXPECTING_REPORT;
+	}
+
+	if (args->push_negotiate && need_pack_data && !args->dry_run) {
+		trace2_region_enter("send_pack", "push_negotiate", r);
+		ret = get_commons_through_negotiation(r, args, remote_refs, &commons);
+		trace2_region_leave("send_pack", "push_negotiate", r);
+		if (ret < 0) {
+			packet_flush(out);
+			goto out;
+		}
 	}
 
 	if (!args->dry_run)

@@ -184,6 +184,8 @@ int cmd_send_pack(int argc,
 	int from_stdin = 0;
 	struct push_cas_option cas = {0};
 	int force_if_includes = 0;
+	int push_negotiate = 0;
+	int negotiation_hints_explicit = -1;
 	struct packet_reader reader;
 
 	struct option options[] = {
@@ -204,6 +206,9 @@ int cmd_send_pack(int argc,
 				N_("revision"), N_("restrict negotiation to this revision")),
 		OPT_STRING_LIST(0, "negotiation-include", &negotiation_include,
 				N_("revision"), N_("include this revision in negotiation")),
+		OPT_INTEGER_F(0, "negotiation-hints-explicit", &negotiation_hints_explicit,
+			      N_("mask of negotiation hints from the command line"),
+			      PARSE_OPT_HIDDEN | PARSE_OPT_NONEG),
 		OPT_BOOL(0, "progress", &progress, N_("force progress reporting")),
 		OPT_BOOL(0, "thin", &use_thin_pack, N_("use thin pack")),
 		OPT_BOOL(0, "atomic", &atomic, N_("request atomic transaction on remote side")),
@@ -244,6 +249,15 @@ int cmd_send_pack(int argc,
 	args.push_options = push_options.nr ? &push_options : NULL;
 	args.negotiation_restrict = &negotiation_restrict;
 	args.negotiation_include = &negotiation_include;
+	repo_config_get_bool(repo, "push.negotiate", &push_negotiate);
+	args.push_negotiate = push_negotiate || negotiation_restrict.nr ||
+		negotiation_include.nr;
+	if (negotiation_hints_explicit < -1 || negotiation_hints_explicit > 3)
+		die(_("invalid negotiation hint source mask"));
+	args.negotiation_hints_explicit = negotiation_hints_explicit < 0
+		? ((negotiation_restrict.nr ? PUSH_NEGOTIATION_RESTRICT_EXPLICIT : 0) |
+		   (negotiation_include.nr ? PUSH_NEGOTIATION_INCLUDE_EXPLICIT : 0))
+		: negotiation_hints_explicit;
 	args.url = dest;
 
 	if (from_stdin) {

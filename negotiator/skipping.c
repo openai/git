@@ -5,6 +5,7 @@
 #include "../commit.h"
 #include "../fetch-negotiator.h"
 #include "../hex.h"
+#include "../oidset.h"
 #include "../prio-queue.h"
 #include "../refs.h"
 #include "../repository.h"
@@ -46,7 +47,9 @@ struct entry {
 };
 
 struct data {
+	struct fetch_negotiator *owner;
 	struct prio_queue rev_list;
+	struct oidset sent_includes;
 
 	/*
 	 * The number of non-COMMON commits in rev_list.
@@ -64,6 +67,8 @@ static int compare(const void *a_, const void *b_, void *data UNUSED)
 static struct entry *rev_list_push(struct data *data, struct commit *commit, int mark)
 {
 	struct entry *entry;
+	if (!fetch_negotiator_work(data->owner))
+		return NULL;
 	commit->object.flags |= mark | SEEN;
 
 	CALLOC_ARRAY(entry, 1);
@@ -108,6 +113,8 @@ static void mark_common(struct data *data, struct commit *seen_commit)
 		if (!c->object.parsed)
 			continue;
 		for (p = c->parents; p; p = p->next) {
+			if (!fetch_negotiator_work(data->owner))
+				break;
 			if (!(p->item->object.flags & SEEN) ||
 			    (p->item->object.flags & COMMON))
 				continue;
@@ -144,6 +151,8 @@ static int push_parent(struct data *data, struct entry *entry,
 		 * Find the existing entry and use it.
 		 */
 		prio_queue_for_each(&data->rev_list, parent_entry) {
+			if (!fetch_negotiator_work(data->owner))
+				return 0;
 			if (parent_entry->commit == to_push)
 				goto parent_found;
 		}
@@ -152,6 +161,8 @@ parent_found:
 		;
 	} else {
 		parent_entry = rev_list_push(data, to_push, 0);
+		if (!parent_entry)
+			return 0;
 	}
 
 	if (entry->commit->object.flags & (COMMON | ADVERTISED)) {
@@ -170,8 +181,9 @@ parent_found:
 	return 1;
 }
 
-static const struct object_id *get_rev(struct data *data)
+static const struct object_id *get_rev(struct fetch_negotiator *n)
 {
+	struct data *data = n->data;
 	struct commit *to_send = NULL;
 
 	while (to_send == NULL) {
@@ -181,6 +193,8 @@ static const struct object_id *get_rev(struct data *data)
 		int parent_pushed = 0;
 
 		if (data->non_common_revs == 0)
+			return NULL;
+		if (!fetch_negotiator_work(n))
 			return NULL;
 
 		entry = prio_queue_get(&data->rev_list);
@@ -195,8 +209,11 @@ static const struct object_id *get_rev(struct data *data)
 			to_send = commit;
 
 		repo_parse_commit(the_repository, commit);
-		for (p = commit->parents; p; p = p->next)
+		for (p = commit->parents; p; p = p->next) {
+			if (!fetch_negotiator_work(n))
+				break;
 			parent_pushed |= push_parent(data, entry, p->item);
+		}
 
 		if (!(commit->object.flags & COMMON) && !parent_pushed)
 			/*
@@ -207,6 +224,8 @@ static const struct object_id *get_rev(struct data *data)
 			to_send = commit;
 
 		free(entry);
+		if (to_send && oidset_contains(&data->sent_includes, &to_send->object.oid))
+			to_send = NULL;
 	}
 
 	return &to_send->object.oid;
@@ -231,27 +250,27 @@ static const struct object_id *next(struct fetch_negotiator *n)
 {
 	n->known_common = NULL;
 	n->add_tip = NULL;
-	return get_rev(n->data);
+	return get_rev(n);
 }
 
 static int ack(struct fetch_negotiator *n, struct commit *c)
 {
+	struct data *data = n->data;
 	int known_to_be_common = !!(c->object.flags & COMMON);
-	if (!(c->object.flags & SEEN))
+	if (!(c->object.flags & SEEN) &&
+	    !oidset_contains(&data->sent_includes, &c->object.oid))
 		die("received ack for commit %s not sent as 'have'",
 		    oid_to_hex(&c->object.oid));
-	mark_common(n->data, c);
+	if (!(c->object.flags & SEEN))
+		c->object.flags |= SEEN | POPPED;
+	mark_common(data, c);
 	return known_to_be_common;
 }
 
 static void have_sent(struct fetch_negotiator *n, struct commit *c)
 {
-	if (repo_parse_commit(the_repository, c))
-		return;
-	/* An unconditional HAVE can bypass the queue entirely. */
-	if (!(c->object.flags & SEEN))
-		c->object.flags |= SEEN | POPPED;
-	mark_common(n->data, c);
+	struct data *data = n->data;
+	oidset_insert(&data->sent_includes, &c->object.oid);
 }
 
 static void release(struct fetch_negotiator *n)
@@ -261,6 +280,7 @@ static void release(struct fetch_negotiator *n)
 	prio_queue_for_each(&data->rev_list, entry)
 		free(entry);
 	clear_prio_queue(&data->rev_list);
+	oidset_clear(&data->sent_includes);
 	FREE_AND_NULL(data);
 }
 
@@ -273,7 +293,9 @@ void skipping_negotiator_init(struct fetch_negotiator *negotiator)
 	negotiator->ack = ack;
 	negotiator->have_sent = have_sent;
 	negotiator->release = release;
+	negotiator->limit_work = 0;
 	negotiator->data = CALLOC_ARRAY(data, 1);
+	data->owner = negotiator;
 	data->rev_list.compare = compare;
 
 	if (marked)

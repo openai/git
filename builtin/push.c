@@ -439,6 +439,7 @@ static int do_push(int flags,
 		   struct remote *remote)
 {
 	int errs;
+	int push_negotiate = 0;
 	struct strvec *url;
 	struct refspec *push_refspec = &rs;
 
@@ -456,10 +457,16 @@ static int do_push(int flags,
 				   &negotiation_restrict);
 	replace_negotiation_config(&remote->negotiation_include,
 				   &negotiation_include);
+	repo_config_get_bool(the_repository, "push.negotiate", &push_negotiate);
+	push_negotiate |= !!(negotiation_restrict.nr || negotiation_include.nr);
 	url = push_url_of_remote(remote);
 	for (size_t i = 0; i < url->nr; i++) {
 		struct transport *transport =
 			transport_get(remote, url->v[i]);
+		transport->push_negotiate = push_negotiate;
+		transport->negotiation_hints_explicit =
+			(negotiation_restrict.nr ? PUSH_NEGOTIATION_RESTRICT_EXPLICIT : 0) |
+			(negotiation_include.nr ? PUSH_NEGOTIATION_INCLUDE_EXPLICIT : 0);
 		if (flags & TRANSPORT_PUSH_OPTIONS)
 			transport->push_options = push_options;
 		if (push_with_options(transport, push_refspec, flags))
@@ -775,11 +782,6 @@ int cmd_push(int argc,
 	packet_trace_identity("push");
 	repo_config(the_repository, git_push_config, &flags);
 	argc = parse_options(argc, argv, prefix, options, push_usage, 0);
-	if (negotiation_restrict.nr || negotiation_include.nr) {
-		/* An explicit negotiation option overrides push.negotiate=false. */
-		git_config_push_parameter("push.negotiate=true");
-		repo_config_clear(the_repository);
-	}
 	push_options = (push_options_cmdline.nr
 		? &push_options_cmdline
 		: &push_options_config);

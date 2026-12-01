@@ -65,7 +65,12 @@ do
 	list)
 		test -n "$object_format" &&
 			echo ":object-format $(git rev-parse --show-object-format=storage)"
-		git for-each-ref --format='? %(refname)' 'refs/heads/' 'refs/tags/'
+		if test -n "$GIT_REMOTE_TESTGIT_LIST_OIDS"
+		then
+			git for-each-ref --format='%(objectname) %(refname)' 'refs/heads/' 'refs/tags/'
+		else
+			git for-each-ref --format='? %(refname)' 'refs/heads/' 'refs/tags/'
+		fi
 		head=$(git symbolic-ref HEAD)
 		echo "@$head HEAD"
 		echo

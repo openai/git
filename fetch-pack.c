@@ -65,6 +65,8 @@ static struct string_list uri_protocols = STRING_LIST_INIT_DUP;
  * give up traversing our history.
  */
 #define MAX_IN_VAIN 256
+#define MAX_NEGOTIATE_ONLY_HAVES 4096
+#define MAX_NEGOTIATE_ONLY_WORK 16384
 
 static int multi_ack, use_sideband;
 /* Allow specifying sha1 if it is a ref tip. */
@@ -2244,17 +2246,30 @@ void negotiate_using_fetch(const struct oid_array *negotiation_restrict_tips,
 	struct oidset negotiation_include_oids = OIDSET_INIT;
 	int haves_to_send = INITIAL_FLUSH;
 	int in_vain = 0;
-	int seen_ack = 0;
 	int seen_walk_ack = 0;
+	int total_haves = 0;
 	int last_iteration = 0;
 	int negotiation_round = 0;
 	timestamp_t min_generation = GENERATION_NUMBER_INFINITY;
 
+	if (negotiation_restrict_tips->nr > FETCH_NEGOTIATION_MAX_ROOTS) {
+		die_message(_("too many negotiation restriction tips (limit %d)"),
+			    FETCH_NEGOTIATION_MAX_ROOTS);
+		exit(FETCH_NEGOTIATION_INVALID_RESTRICT);
+	}
 	fetch_negotiator_init(the_repository, &negotiator);
+	negotiator.limit_work = 1;
+	negotiator.work_left = MAX_NEGOTIATE_ONLY_WORK;
 	mark_tips(&negotiator, negotiation_restrict_tips);
 
 	add_oids_to_set(negotiation_include_tips,
 			&negotiation_include_oids);
+	if (oidset_size(&negotiation_include_oids) >= MAX_NEGOTIATE_ONLY_HAVES) {
+		die_message(_("too many negotiation includes (limit %d)"),
+			    MAX_NEGOTIATE_ONLY_HAVES - 1);
+		exit(FETCH_NEGOTIATION_INVALID_INCLUDE);
+	}
+	total_haves = oidset_size(&negotiation_include_oids);
 
 	packet_reader_init(&reader, fd[0], NULL, 0,
 			   PACKET_READ_CHOMP_NEWLINE |
@@ -2267,6 +2282,7 @@ void negotiate_using_fetch(const struct oid_array *negotiation_restrict_tips,
 	trace2_region_enter("fetch-pack", "negotiate_using_fetch", the_repository);
 	while (!last_iteration) {
 		int haves_added;
+		int batch_size;
 		struct object_id common_oid;
 		int received_ready = 0;
 
@@ -2280,10 +2296,21 @@ void negotiate_using_fetch(const struct oid_array *negotiation_restrict_tips,
 
 		packet_buf_write(&req_buf, "wait-for-done");
 
+		if (haves_to_send > MAX_NEGOTIATE_ONLY_HAVES - total_haves)
+			haves_to_send = MAX_NEGOTIATE_ONLY_HAVES - total_haves;
+		batch_size = haves_to_send;
 		haves_added = add_haves(&negotiator, &req_buf, &haves_to_send,
-				       &negotiation_include_oids);
+				       negotiation_round == 1 ? &negotiation_include_oids : NULL);
+		if (!haves_added &&
+		    (negotiation_round != 1 || !oidset_size(&negotiation_include_oids))) {
+			trace2_region_leave_printf("negotiation", "round",
+						   the_repository, "%d", negotiation_round);
+			negotiation_round--;
+			break;
+		}
+		total_haves += haves_added;
 		in_vain += haves_added;
-		if (!haves_added || (seen_walk_ack && in_vain >= MAX_IN_VAIN))
+		if (haves_added < batch_size || total_haves >= MAX_NEGOTIATE_ONLY_HAVES)
 			last_iteration = 1;
 
 		trace2_data_intmax("negotiate_using_fetch", the_repository,
@@ -2311,21 +2338,22 @@ void negotiate_using_fetch(const struct oid_array *negotiation_restrict_tips,
 				if (generation < min_generation)
 					min_generation = generation;
 			}
-			/* Repeated include ACKs do not measure walk progress. */
+			/* An include ACK does not measure walk progress. */
 			if (!oidset_contains(&negotiation_include_oids, &common_oid)) {
 				in_vain = 0;
 				seen_walk_ack = 1;
 			}
-			seen_ack = 1;
 			oidset_insert(acked_commits, &common_oid);
 		}
 		if (received_ready)
 			die(_("unexpected 'ready' from remote"));
 		else
 			do_check_stateless_delimiter(stateless_rpc, &reader);
+		if (seen_walk_ack && in_vain >= MAX_IN_VAIN)
+			last_iteration = 1;
 		/* Before the first ACK, no commit can have the COMMON flag. */
 		if (!nt_object_array.nr ||
-		    (seen_ack &&
+		    (oidset_size(acked_commits) &&
 		     can_all_from_reach_with_flag(the_repository, &nt_object_array,
 						  COMMON, REACH_SCRATCH, 0,
 						  min_generation, 1)))
@@ -2337,6 +2365,10 @@ void negotiate_using_fetch(const struct oid_array *negotiation_restrict_tips,
 	trace2_region_leave("fetch-pack", "negotiate_using_fetch", the_repository);
 	trace2_data_intmax("negotiate_using_fetch", the_repository,
 			   "total_rounds", negotiation_round);
+	trace2_data_intmax("negotiate_using_fetch", the_repository,
+			   "total_haves", total_haves);
+	trace2_data_intmax("negotiate_using_fetch", the_repository,
+			   "work_units", MAX_NEGOTIATE_ONLY_WORK - negotiator.work_left);
 
 	clear_common_flag(acked_commits);
 	object_array_clear(&nt_object_array);

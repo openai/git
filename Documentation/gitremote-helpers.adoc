@@ -535,6 +535,12 @@ set by Git if the remote helper has the 'option' capability.
 	Transmit <string> as a push option. As the push option
 	must not contain LF or NUL characters, the string is not encoded.
 
+'option negotiation-hints-explicit' {'0'|'1'|'2'|'3'}::
+	Identify negotiation hints that came from the command line. Value 1 marks
+	`negotiation-restrict`, value 2 marks `negotiation-include`, and value 3
+	marks both. The default is 0. Git sends this optional option before the
+	hints. Helpers that do not support it can return `unsupported`.
+
 'option negotiation-restrict' <revision>::
 	Restrict push negotiation to commits reachable from <revision>.
 	This option can be sent more than once.
@@ -543,7 +549,9 @@ set by Git if the remote helper has the 'option' capability.
 	Include <revision> in the first push negotiation round.
 	This option can be sent more than once.
 +
-The helper must support each requested negotiation option, or the push fails.
+If the helper cannot enforce a negotiation restriction, the push fails.
+If the helper does not support a negotiation include, Git warns and continues
+without the include.
 
 'option from-promisor' {'true'|'false'}::
 	Indicate that these objects are being fetched from a promisor.
