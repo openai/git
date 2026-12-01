@@ -4,6 +4,10 @@
 struct commit;
 struct repository;
 
+#define FETCH_NEGOTIATION_INVALID_RESTRICT 2
+#define FETCH_NEGOTIATION_INVALID_INCLUDE 3
+#define FETCH_NEGOTIATION_MAX_ROOTS 4096
+
 /*
  * An object that supplies the information needed to negotiate the contents of
  * the to-be-sent packfile during a fetch.
@@ -43,16 +47,16 @@ struct fetch_negotiator {
 
 	/*
 	 * Inform the negotiator that the server has the given commit. This
-	 * method must only be called on commits returned by next().
+	 * method must only be called on commits returned by next() or recorded
+	 * by have_sent().
 	 */
 	int (*ack)(struct fetch_negotiator *, struct commit *);
 
 	/*
 	 * Inform the negotiator that this commit has already been sent as
 	 * a "have" line outside of the negotiator's control. The negotiator
-	 * should avoid outputting it from next() and may use it to optimize
-	 * further negotiation (e.g., by treating it and its ancestors as
-	 * common).
+	 * should avoid outputting it from next(). Sending the commit does not
+	 * mean that the server has it; only an ACK establishes that fact.
 	 */
 	void (*have_sent)(struct fetch_negotiator *, struct commit *);
 
@@ -60,7 +64,19 @@ struct fetch_negotiator {
 
 	/* internal use */
 	void *data;
+	unsigned int work_left;
+	unsigned limit_work : 1;
 };
+
+static inline int fetch_negotiator_work(struct fetch_negotiator *negotiator)
+{
+	if (!negotiator->limit_work)
+		return 1;
+	if (!negotiator->work_left)
+		return 0;
+	negotiator->work_left--;
+	return 1;
+}
 
 /*
  * Initialize a negotiator based on the repository settings.

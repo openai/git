@@ -80,6 +80,34 @@ test_expect_success 'pushing to local repo' '
 	compare_refs local HEAD server HEAD
 '
 
+test_expect_success 'unsupported negotiation include does not block a helper push' '
+	git clone --bare server hint-server &&
+	git clone "testgit::${PWD}/hint-server" hint-client &&
+	git -C hint-client push --negotiation-include=HEAD \
+		origin HEAD:refs/heads/include-fallback 2>err &&
+	test_grep "does not support .negotiation-include.; proceeding without it" err &&
+	git -C hint-client rev-parse HEAD >expect &&
+	git -C hint-server rev-parse refs/heads/include-fallback >actual &&
+	test_cmp expect actual
+'
+
+test_expect_success 'helper pushes without pack data do not send negotiation hints' '
+	GIT_REMOTE_TESTGIT_LIST_OIDS=1 git -C hint-client push --negotiation-restrict=HEAD \
+		origin HEAD:refs/heads/include-fallback 2>err &&
+	test_grep ! "negotiation-restrict" err &&
+	git -C hint-client push --negotiation-restrict=HEAD \
+		origin :refs/heads/include-fallback 2>err &&
+	test_grep ! "negotiation-restrict" err &&
+	test_must_fail git -C hint-server show-ref --verify refs/heads/include-fallback
+'
+
+test_expect_success 'unsupported negotiation restriction does not allow unrestricted negotiation' '
+	test_must_fail git -C hint-client push --negotiation-restrict=HEAD \
+		origin HEAD:refs/heads/restricted 2>err &&
+	test_grep "cannot enforce .negotiation-restrict.; refusing unrestricted negotiation" err &&
+	test_must_fail git -C hint-server show-ref --verify refs/heads/restricted
+'
+
 test_expect_success 'fetch new branch' '
 	(cd server &&
 	 git reset --hard &&

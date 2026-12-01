@@ -112,6 +112,10 @@ struct transport {
 	 */
 	unsigned stateless_rpc : 1;
 
+	/* Push negotiation is enabled for this transport. */
+	unsigned push_negotiate : 1;
+	unsigned negotiation_hints_explicit : 2;
+
 	/*
 	 * These strings will be passed to the {pre, post}-receive hook,
 	 * on the remote side, if both sides support the push options capability.

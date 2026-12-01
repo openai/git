@@ -957,7 +957,8 @@ int can_all_from_reach_with_flag(struct repository *r,
 				 unsigned int with_flag,
 				 unsigned int assign_flag,
 				 timestamp_t min_commit_date,
-				 timestamp_t min_generation)
+				 timestamp_t min_generation,
+				 int parsed_only)
 {
 	struct commit **list = NULL;
 	size_t i;
@@ -1016,6 +1017,9 @@ int can_all_from_reach_with_flag(struct repository *r,
 			for (parent = stack->item->parents; parent; parent = parent->next) {
 				if (parent->item->object.flags & (with_flag | RESULT))
 					stack->item->object.flags |= RESULT;
+
+				if (parsed_only && !parent->item->object.parsed)
+					continue;
 
 				if (!(parent->item->object.flags & assign_flag)) {
 					parent->item->object.flags |= assign_flag;
@@ -1096,7 +1100,7 @@ int can_all_from_reach(struct repository *r, struct commit_list *from,
 	}
 
 	result = can_all_from_reach_with_flag(r, &from_objs, PARENT2, PARENT1,
-					      min_commit_date, min_generation);
+					      min_commit_date, min_generation, 0);
 
 	while (from) {
 		clear_commit_marks(from->item, PARENT1);
