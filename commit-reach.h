@@ -87,14 +87,16 @@ int commit_contains(struct ref_filter *filter, struct commit *commit,
  * that is marked with 'with_flag'. As we traverse, use 'assign_flag'
  * as a marker for commits that are already visited. Do not walk
  * commits with date below 'min_commit_date' or generation below
- * 'min_generation'.
+ * 'min_generation'. With 'parsed_only', skip unparsed parents. A false
+ * result can then mean that the path is not yet known.
  */
 int can_all_from_reach_with_flag(struct repository *r,
 				 struct object_array *from,
 				 unsigned int with_flag,
 				 unsigned int assign_flag,
 				 timestamp_t min_commit_date,
-				 timestamp_t min_generation);
+				 timestamp_t min_generation,
+				 int parsed_only);
 int can_all_from_reach(struct repository *r, struct commit_list *from,
 		       struct commit_list *to, int commit_date_cutoff);
 

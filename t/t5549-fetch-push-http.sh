@@ -102,6 +102,24 @@ test_expect_success 'skipping accepts an included HAVE outside the pushed histor
 	test_grep ! "push negotiation failed" skipping.err
 '
 
+test_expect_success 'a session push finds shared topic history beyond the in-vain limit' '
+	setup_session_push &&
+	git -C "$SERVER" config receive.autogc false &&
+	git -C client config gc.auto 0 &&
+	test_commit_bulk -C client --id=long 1200 &&
+	shared=$(git -C client rev-parse HEAD~800) &&
+	git -C client push "$URI" "$shared:refs/heads/shared" &&
+	git -C "$SERVER" config --add receive.hideRefs refs/heads/shared &&
+	GIT_TRACE2_EVENT="$PWD/long.event" GIT_TRACE_PACKET="$PWD/long.packet" \
+		git -C client -c protocol.version=2 -c core.commitGraph=false \
+		-c fetch.negotiationAlgorithm=consecutive \
+		push --negotiation-include=refs/remotes/origin/master \
+		origin HEAD:refs/heads/topic 2>long.err &&
+	test_grep ! "push negotiation failed" long.err &&
+	test_grep "fetch< ACK $shared" long.packet &&
+	grep_wrote 2400 long.event
+'
+
 test_expect_success 'saved push include reaches a redirected HTTP negotiation' '
 	setup_session_push &&
 	base=$(git -C client rev-parse refs/remotes/origin/master) &&

@@ -2245,6 +2245,7 @@ void negotiate_using_fetch(const struct oid_array *negotiation_restrict_tips,
 	int haves_to_send = INITIAL_FLUSH;
 	int in_vain = 0;
 	int seen_ack = 0;
+	int seen_walk_ack = 0;
 	int last_iteration = 0;
 	int negotiation_round = 0;
 	timestamp_t min_generation = GENERATION_NUMBER_INFINITY;
@@ -2282,7 +2283,7 @@ void negotiate_using_fetch(const struct oid_array *negotiation_restrict_tips,
 		haves_added = add_haves(&negotiator, &req_buf, &haves_to_send,
 				       &negotiation_include_oids);
 		in_vain += haves_added;
-		if (!haves_added || (seen_ack && in_vain >= MAX_IN_VAIN))
+		if (!haves_added || (seen_walk_ack && in_vain >= MAX_IN_VAIN))
 			last_iteration = 1;
 
 		trace2_data_intmax("negotiate_using_fetch", the_repository,
@@ -2310,7 +2311,11 @@ void negotiate_using_fetch(const struct oid_array *negotiation_restrict_tips,
 				if (generation < min_generation)
 					min_generation = generation;
 			}
-			in_vain = 0;
+			/* Repeated include ACKs do not measure walk progress. */
+			if (!oidset_contains(&negotiation_include_oids, &common_oid)) {
+				in_vain = 0;
+				seen_walk_ack = 1;
+			}
 			seen_ack = 1;
 			oidset_insert(acked_commits, &common_oid);
 		}
@@ -2323,7 +2328,7 @@ void negotiate_using_fetch(const struct oid_array *negotiation_restrict_tips,
 		    (seen_ack &&
 		     can_all_from_reach_with_flag(the_repository, &nt_object_array,
 						  COMMON, REACH_SCRATCH, 0,
-						  min_generation)))
+						  min_generation, 1)))
 			last_iteration = 1;
 		trace2_region_leave_printf("negotiation", "round",
 					   the_repository, "%d",

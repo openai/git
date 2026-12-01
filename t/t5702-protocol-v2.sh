@@ -918,9 +918,9 @@ pack_offset () {
 
 deep_pack_access_between_rounds () {
 	awk -v offset="$2" '
-		/fetch< NAK/ { after_nak=1; next }
-		after_nak && /fetch> command=fetch/ { exit }
-		after_nak && $NF == offset { print }
+		/fetch< (NAK|ACK)/ { after_reply=1; next }
+		after_reply && /fetch> command=fetch/ { exit }
+		after_reply && $NF == offset { print }
 	' "$1"
 }
 
@@ -946,6 +946,30 @@ test_expect_success 'negotiate-only does not search history after a NAK before a
 	deep_pack_access_between_rounds guard.trace "$offset" >guard.deep &&
 	test_must_be_empty guard.deep &&
 	test_grep "$base" guard.acks
+'
+
+test_expect_success 'an ACK for a newer include does not search unparsed history' '
+	git init ahead-server &&
+	test_commit_bulk -C ahead-server --id=trunk 100 &&
+	git clone --no-local ahead-server ahead-client &&
+	master=$(git -C ahead-client rev-parse HEAD) &&
+	base=$(git -C ahead-client rev-parse HEAD~40) &&
+	deep=$(git -C ahead-client rev-parse HEAD~90) &&
+	idx=$(echo ahead-client/.git/objects/pack/*.idx) &&
+	offset=$(pack_offset "$idx" "$deep") &&
+	test -n "$offset" &&
+	git -C ahead-client checkout -b topic "$base" &&
+	test_commit_bulk -C ahead-client --id=private 16 &&
+	GIT_TRACE_PACKET="$PWD/ahead.trace" \
+	GIT_TRACE_PACK_ACCESS="$PWD/ahead.trace" \
+		git -C ahead-client -c protocol.version=2 \
+		-c core.commitGraph=false -c fetch.negotiationAlgorithm=consecutive \
+		fetch --negotiate-only --negotiation-restrict=HEAD \
+		--negotiation-include="$master" origin >ahead.acks &&
+	test_grep "$master" ahead.acks &&
+	test_grep "$base" ahead.acks &&
+	deep_pack_access_between_rounds ahead.trace "$offset" >ahead.deep &&
+	test_must_be_empty ahead.deep
 '
 
 test_expect_success 'negotiate-only stops after an include-only NAK without a commit restriction' '
