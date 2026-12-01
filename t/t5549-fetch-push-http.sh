@@ -175,9 +175,9 @@ test_expect_success 'negotiation is skipped when no pack can be sent' '
 	GIT_TRACE2_EVENT="$PWD/up-to-date.trace" git -C client \
 		push --negotiation-include=first_commit \
 		"$SERVER" first_commit:refs/heads/up-to-date &&
-	for trace in delete-restrict.trace dry-run.trace up-to-date.trace
+	for trace_file in delete-restrict.trace dry-run.trace up-to-date.trace
 	do
-		test_grep ! "negotiate-only" "$trace" || return 1
+		test_grep ! "negotiate-only" "$trace_file" || return 1
 	done
 '
 
