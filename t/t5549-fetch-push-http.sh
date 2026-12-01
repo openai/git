@@ -87,6 +87,21 @@ test_expect_success 'push include reaches first negotiation round through a sess
 	test "$tip" = "$(git -C "$SERVER" rev-parse refs/heads/session-topic)"
 '
 
+test_expect_success 'skipping accepts an included HAVE outside the pushed history' '
+	setup_session_push &&
+	git -C client checkout -b ahead first_commit &&
+	test_commit -C client advanced &&
+	git -C client push "$URI" ahead:refs/remotes/origin/advanced &&
+	git -C client update-ref refs/remotes/origin/master ahead &&
+	master=$(git -C client rev-parse ahead) &&
+	GIT_TRACE_PACKET="$PWD/skipping.packet" git -C client \
+		-c protocol.version=2 -c fetch.negotiationAlgorithm=skipping \
+		push --negotiation-include=refs/remotes/origin/master \
+		origin main:refs/heads/topic 2>skipping.err &&
+	test_grep "fetch< ACK $master" skipping.packet &&
+	test_grep ! "push negotiation failed" skipping.err
+'
+
 test_expect_success 'saved push include reaches a redirected HTTP negotiation' '
 	setup_session_push &&
 	base=$(git -C client rev-parse refs/remotes/origin/master) &&

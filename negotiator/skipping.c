@@ -248,6 +248,9 @@ static void have_sent(struct fetch_negotiator *n, struct commit *c)
 {
 	if (repo_parse_commit(the_repository, c))
 		return;
+	/* An unconditional HAVE can bypass the queue entirely. */
+	if (!(c->object.flags & SEEN))
+		c->object.flags |= SEEN | POPPED;
 	mark_common(n->data, c);
 }
 
