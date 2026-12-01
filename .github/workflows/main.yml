@@ -11,7 +11,7 @@ jobs:
       - name: Install build and CVS tools
         run: |
           apt-get -q update
-          DEBIAN_FRONTEND=noninteractive apt-get -q -y install git gcc make cvs zlib1g-dev libssl-dev libexpat1-dev perl libdbd-sqlite3-perl
+          DEBIAN_FRONTEND=noninteractive apt-get -q -y install git gcc cargo make cvs zlib1g-dev libssl-dev libexpat1-dev perl libdbd-sqlite3-perl
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - name: Prepare builder
         run: |
