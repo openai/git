@@ -257,7 +257,7 @@ int cmd_send_pack(int argc,
 	args.negotiation_hints_explicit = negotiation_hints_explicit < 0
 		? ((negotiation_restrict.nr ? PUSH_NEGOTIATION_RESTRICT_EXPLICIT : 0) |
 		   (negotiation_include.nr ? PUSH_NEGOTIATION_INCLUDE_EXPLICIT : 0))
-		: negotiation_hints_explicit;
+		: (unsigned int)negotiation_hints_explicit;
 	args.url = dest;
 
 	if (from_stdin) {
