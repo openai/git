@@ -913,7 +913,8 @@ test_expect_success 'file:// --negotiate-only' '
 '
 
 pack_offset () {
-	git verify-pack -v "$1" | awk -v oid="$2" '$1 == oid { print $5 }'
+	git -C "$1" verify-pack -v "$PWD/$2" |
+	awk -v oid="$3" '$1 == oid { print $5 }'
 }
 
 deep_pack_access_between_rounds () {
@@ -931,7 +932,7 @@ test_expect_success 'negotiate-only does not search history after a NAK before a
 	base=$(git -C guard-client rev-parse HEAD) &&
 	deep=$(git -C guard-client rev-parse HEAD~64) &&
 	idx=$(echo guard-client/.git/objects/pack/*.idx) &&
-	offset=$(pack_offset "$idx" "$deep") &&
+	offset=$(pack_offset guard-client "$idx" "$deep") &&
 	test -n "$offset" &&
 	test_commit_bulk -C guard-client --id=private 16 &&
 	test_when_finished "rm -f guard.trace guard.acks guard.deep" &&
@@ -956,7 +957,7 @@ test_expect_success 'an ACK for a newer include does not search unparsed history
 	base=$(git -C ahead-client rev-parse HEAD~40) &&
 	deep=$(git -C ahead-client rev-parse HEAD~90) &&
 	idx=$(echo ahead-client/.git/objects/pack/*.idx) &&
-	offset=$(pack_offset "$idx" "$deep") &&
+	offset=$(pack_offset ahead-client "$idx" "$deep") &&
 	test -n "$offset" &&
 	git -C ahead-client checkout -b topic "$base" &&
 	test_commit_bulk -C ahead-client --id=private 16 &&
