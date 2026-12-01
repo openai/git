@@ -50,6 +50,85 @@ test_expect_success 'push with negotiation' '
 	grep_wrote 3 event # 1 commit, 1 tree, 1 blob
 '
 
+setup_session_push () {
+	setup_client_and_server &&
+	git -C client remote add origin "$HTTPD_URL/pando-session/server" &&
+	git -C client update-ref refs/remotes/origin/master first_commit &&
+	test_commit_bulk -C client --id=private 16
+}
+
+first_negotiation_round () {
+	awk '/fetch> command=fetch/ { in_round=1 }
+		in_round { print }
+		in_round && /fetch< (ACK|NAK)/ { exit }' "$1"
+}
+
+test_expect_success 'push include reaches first negotiation round through a session redirect' '
+	setup_session_push &&
+	base=$(git -C client rev-parse refs/remotes/origin/master) &&
+	saved=$(git -C client rev-parse second_commit) &&
+	tip=$(git -C client rev-parse HEAD) &&
+	git -C client config remote.origin.negotiationInclude second_commit &&
+	test_when_finished "rm -f packet curl first-round" &&
+	GIT_TRACE_PACKET="$PWD/packet" GIT_TRACE_CURL="$PWD/curl" \
+		git -C client -c protocol.version=2 \
+		-c fetch.negotiationAlgorithm=consecutive -c push.negotiate=false \
+		push --negotiation-include="refs/remotes/origin/master^{commit}" \
+		origin HEAD:refs/heads/session-topic &&
+	first_negotiation_round packet >first-round &&
+	test_grep "fetch> have $tip" first-round &&
+	test_grep "fetch> have $base" first-round &&
+	test_grep ! "fetch> have $saved" first-round &&
+	test_grep "fetch< ACK $base" first-round &&
+	test_grep "GET /pando-session/server/info/refs?service=git-receive-pack" curl &&
+	test_grep "GET /pando-session/server;git-session=test/info/refs?service=git-receive-pack" curl &&
+	test_grep "POST /pando-session/server;git-session=test/git-upload-pack" curl &&
+	test_grep "POST /pando-session/server;git-session=test/git-receive-pack" curl &&
+	test "$tip" = "$(git -C "$SERVER" rev-parse refs/heads/session-topic)"
+'
+
+test_expect_success 'saved push include reaches a redirected HTTP negotiation' '
+	setup_session_push &&
+	base=$(git -C client rev-parse refs/remotes/origin/master) &&
+	git -C client config remote.origin.negotiationInclude \
+		"refs/remotes/origin/master^{commit}" &&
+	test_when_finished "rm -f packet first-round" &&
+	GIT_TRACE_PACKET="$PWD/packet" git -C client \
+		-c protocol.version=2 -c push.negotiate=true \
+		push origin HEAD:refs/heads/configured-topic &&
+	first_negotiation_round packet >first-round &&
+	test_grep "fetch> have $base" first-round &&
+	test_grep "fetch< ACK $base" first-round
+'
+
+test_expect_success 'push negotiation tip and restrict replace the default traversal roots' '
+	setup_session_push &&
+	base=$(git -C client rev-parse first_commit) &&
+	second=$(git -C client rev-parse second_commit) &&
+	tip=$(git -C client rev-parse HEAD) &&
+	test_when_finished "rm -f packet first-round" &&
+	GIT_TRACE_PACKET="$PWD/packet" git -C client -c protocol.version=2 \
+		push --negotiation-tip=first_commit \
+		--negotiation-restrict=second_commit \
+		origin HEAD:refs/heads/restricted-topic &&
+	first_negotiation_round packet >first-round &&
+	test_grep "fetch> have $base" first-round &&
+	test_grep "fetch> have $second" first-round &&
+	test_grep ! "fetch> have $tip" first-round
+'
+
+test_expect_success 'deletion with a saved include does not start negotiation' '
+	setup_session_push &&
+	git -C client push "$URI" first_commit:refs/heads/to-delete &&
+	git -C client config remote.origin.negotiationInclude first_commit &&
+	test_when_finished "rm -f delete.trace" &&
+	GIT_TRACE2_EVENT="$PWD/delete.trace" git -C client \
+		-c protocol.version=2 -c push.negotiate=true \
+		push origin :refs/heads/to-delete &&
+	test_grep ! "negotiate-only" delete.trace &&
+	test_must_fail git -C "$SERVER" show-ref --verify refs/heads/to-delete
+'
+
 test_expect_success 'push with negotiation proceeds anyway even if negotiation fails' '
 	setup_client_and_server &&
 

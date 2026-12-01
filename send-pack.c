@@ -432,20 +432,20 @@ static void get_commons_through_negotiation(struct repository *r,
 		}
 	}
 
+	/* An include alone cannot supply the required negotiation root. */
+	if (!nr_negotiation) {
+		child_process_clear(&child);
+		return;
+	}
+
 	if (negotiation_include && negotiation_include->nr) {
 		struct string_list_item *item;
 		for_each_string_list_item(item, negotiation_include)
 			strvec_pushf(&child.args, "--negotiation-include=%s",
 				     item->string);
-		nr_negotiation += negotiation_include->nr;
 	}
 
 	strvec_push(&child.args, url);
-
-	if (!nr_negotiation) {
-		child_process_clear(&child);
-		return;
-	}
 
 	if (start_command(&child))
 		die(_("send-pack: unable to fork off fetch subprocess"));

@@ -2,6 +2,7 @@
 
 #include "git-compat-util.h"
 #include "transport.h"
+#include "config.h"
 #include "quote.h"
 #include "run-command.h"
 #include "commit.h"
@@ -1007,6 +1008,9 @@ static int push_update_refs_status(struct helper_data *data,
 static void set_common_push_options(struct transport *transport,
 				   const char *name, int flags)
 {
+	int negotiate = 0;
+	struct string_list_item *item;
+
 	if (flags & TRANSPORT_PUSH_DRY_RUN) {
 		if (set_helper_option(transport, "dry-run", "true") != 0)
 			die(_("helper %s does not support dry-run"), name);
@@ -1028,10 +1032,19 @@ static void set_common_push_options(struct transport *transport,
 			    name, TRANS_OPT_FORCE_IF_INCLUDES);
 
 	if (flags & TRANSPORT_PUSH_OPTIONS) {
-		struct string_list_item *item;
 		for_each_string_list_item(item, transport->push_options)
 			if (set_helper_option(transport, "push-option", item->string) != 0)
 				die(_("helper %s does not support 'push-option'"), name);
+	}
+
+	repo_config_get_bool(the_repository, "push.negotiate", &negotiate);
+	if (negotiate) {
+		for_each_string_list_item(item, &transport->remote->negotiation_restrict)
+			if (set_helper_option(transport, "negotiation-restrict", item->string))
+				die(_("helper %s does not support 'negotiation-restrict'"), name);
+		for_each_string_list_item(item, &transport->remote->negotiation_include)
+			if (set_helper_option(transport, "negotiation-include", item->string))
+				die(_("helper %s does not support 'negotiation-include'"), name);
 	}
 }
 

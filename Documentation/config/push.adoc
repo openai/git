@@ -132,7 +132,9 @@ This will result in only b (a and c are cleared).
 	sent by rounds of negotiation in which the client and the
 	server attempt to find commits in common. If `false`, Git will
 	rely solely on the server's ref advertisement to find commits
-	in common.
+	in common. An explicit `git push --negotiation-restrict`,
+	`--negotiation-tip`, or `--negotiation-include` option enables
+	negotiation even when this setting is `false`.
 
 `push.useBitmaps`::
 	If set to `false`, disable use of bitmaps for `git push` even if

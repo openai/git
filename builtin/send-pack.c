@@ -173,6 +173,8 @@ int cmd_send_pack(int argc,
 	unsigned quiet = 0;
 	int push_cert = 0;
 	struct string_list push_options = STRING_LIST_INIT_NODUP;
+	struct string_list negotiation_restrict = STRING_LIST_INIT_NODUP;
+	struct string_list negotiation_include = STRING_LIST_INIT_NODUP;
 	unsigned use_thin_pack = 0;
 	unsigned atomic = 0;
 	unsigned stateless_rpc = 0;
@@ -198,6 +200,10 @@ int cmd_send_pack(int argc,
 		OPT_STRING_LIST(0, "push-option", &push_options,
 				N_("server-specific"),
 				N_("option to transmit")),
+		OPT_STRING_LIST(0, "negotiation-restrict", &negotiation_restrict,
+				N_("revision"), N_("restrict negotiation to this revision")),
+		OPT_STRING_LIST(0, "negotiation-include", &negotiation_include,
+				N_("revision"), N_("include this revision in negotiation")),
 		OPT_BOOL(0, "progress", &progress, N_("force progress reporting")),
 		OPT_BOOL(0, "thin", &use_thin_pack, N_("use thin pack")),
 		OPT_BOOL(0, "atomic", &atomic, N_("request atomic transaction on remote side")),
@@ -236,6 +242,8 @@ int cmd_send_pack(int argc,
 	args.atomic = atomic;
 	args.stateless_rpc = stateless_rpc;
 	args.push_options = push_options.nr ? &push_options : NULL;
+	args.negotiation_restrict = &negotiation_restrict;
+	args.negotiation_include = &negotiation_include;
 	args.url = dest;
 
 	if (from_stdin) {
@@ -347,6 +355,8 @@ int cmd_send_pack(int argc,
 
 cleanup:
 	string_list_clear(&push_options, 0);
+	string_list_clear(&negotiation_restrict, 0);
+	string_list_clear(&negotiation_include, 0);
 	free_refs(remote_refs);
 	free_refs(local_refs);
 	refspec_clear(&rs);
