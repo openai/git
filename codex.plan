@@ -25,6 +25,7 @@
 	topic = refs/heads/af/codex/webdav-redirect-credentials
 	topic = refs/heads/dr/codex/reuse-packfile-uri
 	topic = refs/heads/tb/codex/windows-bundled-bash
+	topic = refs/heads/tb/codex/serialize-expensive-tests
 
 [branch "tb/codex/automation"]
 	remote = .
@@ -186,3 +187,10 @@
 	source-tip = d751f4e76c41812c61a3f63f009188498bb9f512
 	source-base = 3a704dfc85e3e691f90af6a3ecb151ac11166568
 	merge = refs/heads/tb/codex/pin-windows-sdk
+
+[branch "tb/codex/serialize-expensive-tests"]
+	remote = .
+	source-ref = refs/heads/tb/codex/serialize-expensive-tests
+	source-tip = 464b6a6425867995788de62bac5dd0903f0e87e5
+	source-base = eacee88cf8a27cb141c64433465da2542806facf
+	merge = refs/heads/master
