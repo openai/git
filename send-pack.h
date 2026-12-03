@@ -16,6 +16,9 @@ struct repository;
 /* At least one reference has been rejected by the remote side. */
 #define ERROR_SEND_PACK_BAD_REF_STATUS 1
 
+#define PUSH_NEGOTIATION_RESTRICT_EXPLICIT (1U << 0)
+#define PUSH_NEGOTIATION_INCLUDE_EXPLICIT (1U << 1)
+
 struct send_pack_args {
 	const char *url;
 	const struct string_list *negotiation_include;
@@ -30,6 +33,8 @@ struct send_pack_args {
 		use_ofs_delta:1,
 		no_ref_delta:1,
 		dry_run:1,
+		push_negotiate:1,
+		negotiation_hints_explicit:2,
 		/* One of the SEND_PACK_PUSH_CERT_* constants. */
 		push_cert:2,
 		stateless_rpc:1,

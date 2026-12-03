@@ -962,6 +962,8 @@ static int git_transport_push(struct transport *transport, struct ref *remote_re
 	args.quiet = (transport->verbose < 0);
 	args.progress = transport->progress;
 	args.dry_run = !!(flags & TRANSPORT_PUSH_DRY_RUN);
+	args.push_negotiate = transport->push_negotiate;
+	args.negotiation_hints_explicit = transport->negotiation_hints_explicit;
 	args.porcelain = !!(flags & TRANSPORT_PUSH_PORCELAIN);
 	args.atomic = !!(flags & TRANSPORT_PUSH_ATOMIC);
 	args.push_options = transport->push_options;

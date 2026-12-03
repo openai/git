@@ -4,6 +4,7 @@
 #include "default.h"
 #include "../commit.h"
 #include "../fetch-negotiator.h"
+#include "../oidset.h"
 #include "../prio-queue.h"
 #include "../refs.h"
 #include "../repository.h"
@@ -18,14 +19,18 @@
 static int marked;
 
 struct negotiation_state {
+	struct fetch_negotiator *owner;
 	struct prio_queue rev_list;
 	int non_common_revs;
+	struct oidset sent_includes;
 };
 
 static void rev_list_push(struct negotiation_state *ns,
 			  struct commit *commit, int mark)
 {
 	if (!(commit->object.flags & mark)) {
+		if (!fetch_negotiator_work(ns->owner))
+			return;
 		commit->object.flags |= mark;
 
 		if (repo_parse_commit(the_repository, commit))
@@ -86,6 +91,9 @@ static void mark_common(struct negotiation_state *ns, struct commit *commit,
 					parents = parents->next) {
 				struct commit *p = parents->item;
 
+				if (!fetch_negotiator_work(ns->owner))
+					break;
+
 				if (p->object.flags & COMMON)
 					continue;
 
@@ -105,8 +113,9 @@ static void mark_common(struct negotiation_state *ns, struct commit *commit,
 /*
  * Get the next rev to send, ignoring the common.
  */
-static const struct object_id *get_rev(struct negotiation_state *ns)
+static const struct object_id *get_rev(struct fetch_negotiator *n)
 {
+	struct negotiation_state *ns = n->data;
 	struct commit *commit = NULL;
 
 	while (commit == NULL) {
@@ -114,6 +123,8 @@ static const struct object_id *get_rev(struct negotiation_state *ns)
 		struct commit_list *parents;
 
 		if (ns->non_common_revs == 0)
+			return NULL;
+		if (!fetch_negotiator_work(n))
 			return NULL;
 
 		commit = prio_queue_get(&ns->rev_list);
@@ -138,12 +149,16 @@ static const struct object_id *get_rev(struct negotiation_state *ns)
 			mark = SEEN;
 
 		while (parents) {
+			if (!fetch_negotiator_work(n))
+				break;
 			if (!(parents->item->object.flags & SEEN))
 				rev_list_push(ns, parents->item, mark);
 			if (mark & COMMON)
 				mark_common(ns, parents->item, 1, 0);
 			parents = parents->next;
 		}
+		if (commit && oidset_contains(&ns->sent_includes, &commit->object.oid))
+			commit = NULL;
 	}
 
 	return &commit->object.oid;
@@ -167,26 +182,32 @@ static const struct object_id *next(struct fetch_negotiator *n)
 {
 	n->known_common = NULL;
 	n->add_tip = NULL;
-	return get_rev(n->data);
+	return get_rev(n);
 }
 
 static int ack(struct fetch_negotiator *n, struct commit *c)
 {
+	struct negotiation_state *ns = n->data;
 	int known_to_be_common = !!(c->object.flags & COMMON);
-	mark_common(n->data, c, 0, 1);
+
+	if (!(c->object.flags & SEEN) &&
+	    oidset_contains(&ns->sent_includes, &c->object.oid))
+		c->object.flags |= SEEN | POPPED;
+	mark_common(ns, c, 0, 1);
 	return known_to_be_common;
 }
 
 static void have_sent(struct fetch_negotiator *n, struct commit *c)
 {
-	if (repo_parse_commit(the_repository, c))
-		return;
-	mark_common(n->data, c, 0, 0);
+	struct negotiation_state *ns = n->data;
+	oidset_insert(&ns->sent_includes, &c->object.oid);
 }
 
 static void release(struct fetch_negotiator *n)
 {
-	clear_prio_queue(&((struct negotiation_state *)n->data)->rev_list);
+	struct negotiation_state *ns = n->data;
+	clear_prio_queue(&ns->rev_list);
+	oidset_clear(&ns->sent_includes);
 	FREE_AND_NULL(n->data);
 }
 
@@ -199,7 +220,9 @@ void default_negotiator_init(struct fetch_negotiator *negotiator)
 	negotiator->ack = ack;
 	negotiator->have_sent = have_sent;
 	negotiator->release = release;
+	negotiator->limit_work = 0;
 	negotiator->data = CALLOC_ARRAY(ns, 1);
+	ns->owner = negotiator;
 	ns->rev_list.compare = compare_commits_by_commit_date;
 
 	if (marked)

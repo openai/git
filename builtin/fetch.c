@@ -19,6 +19,7 @@
 #include "oidset.h"
 #include "oid-array.h"
 #include "commit.h"
+#include "fetch-negotiator.h"
 #include "string-list.h"
 #include "remote.h"
 #include "transport.h"
@@ -101,6 +102,7 @@ static struct refspec refmap;
 static struct string_list server_options = STRING_LIST_INIT_DUP;
 static struct string_list negotiation_restrict = STRING_LIST_INIT_NODUP;
 static struct string_list negotiation_include = STRING_LIST_INIT_NODUP;
+static int strict_negotiation_tips;
 
 struct fetch_config {
 	enum display_format display_format;
@@ -1556,11 +1558,46 @@ static void set_option(struct transport *transport, const char *name, const char
 }
 
 
-static int add_oid(const struct reference *ref, void *cb_data)
-{
-	struct oid_array *oids = cb_data;
+struct negotiation_tip_data {
+	struct oid_array *oids;
+	const char *argname;
+};
 
-	oid_array_append(oids, ref->oid);
+static int negotiation_invalid_status(const char *argname)
+{
+	return !strcmp(argname, "--negotiation-include")
+		? FETCH_NEGOTIATION_INVALID_INCLUDE
+		: FETCH_NEGOTIATION_INVALID_RESTRICT;
+}
+
+static void add_negotiation_oid(struct negotiation_tip_data *data,
+				const struct object_id *oid, const char *name)
+{
+	struct commit *commit;
+
+	if (strict_negotiation_tips && data->oids->nr >= FETCH_NEGOTIATION_MAX_ROOTS) {
+		die_message(_("too many %s tips (limit %d)"), data->argname,
+			    FETCH_NEGOTIATION_MAX_ROOTS);
+		exit(negotiation_invalid_status(data->argname));
+	}
+	commit = lookup_commit_reference_gently(the_repository, oid, 1);
+
+	if (!commit) {
+		if (strict_negotiation_tips) {
+			die_message(_("%s=%s does not name a commit"), data->argname, name);
+			exit(negotiation_invalid_status(data->argname));
+		}
+		warning(_("ignoring %s=%s because it does not name a commit"),
+			data->argname, name);
+		return;
+	}
+	oid_array_append(data->oids, &commit->object.oid);
+}
+
+static int add_negotiation_ref(const struct reference *ref, void *cb_data)
+{
+	struct negotiation_tip_data *data = cb_data;
+	add_negotiation_oid(data, ref->oid, ref->name);
 	return 0;
 }
 
@@ -1569,6 +1606,7 @@ static void add_negotiation_tips(struct string_list *input_list,
 				 const char *argname)
 {
 	struct oid_array *oids = xcalloc(1, sizeof(*oids));
+	struct negotiation_tip_data data = { oids, argname };
 	int i;
 
 	for (i = 0; i < input_list->nr; i++) {
@@ -1580,24 +1618,64 @@ static void add_negotiation_tips(struct string_list *input_list,
 		if (!has_glob_specials(s)) {
 			struct object_id oid;
 
-			/* Ignore missing reference. */
-			if (repo_get_oid(the_repository, s, &oid))
+			if (repo_get_oid(the_repository, s, &oid)) {
+				if (strict_negotiation_tips) {
+					die_message(_("%s=%s does not name a revision"), argname, s);
+					exit(negotiation_invalid_status(argname));
+				}
 				continue;
+			}
 			/* Fail on missing object pointed by ref. */
-			if (!odb_has_object(the_repository->objects, &oid, 0))
+			if (!odb_has_object(the_repository->objects, &oid, 0)) {
+				if (strict_negotiation_tips) {
+					die_message(_("the object %s does not exist"), s);
+					exit(negotiation_invalid_status(argname));
+				}
 				die(_("the object %s does not exist"), s);
+			}
 
-			oid_array_append(oids, &oid);
+			add_negotiation_oid(&data, &oid, s);
 			continue;
 		}
 		old_nr = oids->nr;
 		refs_for_each_ref_ext(get_main_ref_store(the_repository),
-				      add_oid, oids, &opts);
-		if (old_nr == oids->nr)
+				      add_negotiation_ref, &data, &opts);
+		if (old_nr == oids->nr) {
+			if (strict_negotiation_tips) {
+				die_message(_("%s=%s does not match any commit refs"), argname, s);
+				exit(negotiation_invalid_status(argname));
+			}
 			warning(_("ignoring %s=%s because it does not match any refs"),
 				argname, s);
+		}
 	}
 	*output_list = oids;
+}
+
+static void prepare_negotiation_include(struct transport *transport,
+					struct remote *remote)
+{
+	if (negotiation_include.nr) {
+		if (transport->smart_options)
+			add_negotiation_tips(&negotiation_include,
+					     &transport->smart_options->negotiation_include_tips,
+					     "--negotiation-include");
+		else
+			warning(_("ignoring %s because the protocol does not support it"),
+				"--negotiation-include");
+	} else if (remote->negotiation_include.nr) {
+		if (transport->smart_options)
+			add_negotiation_tips(&remote->negotiation_include,
+					     &transport->smart_options->negotiation_include_tips,
+					     "--negotiation-include");
+		else {
+			struct strbuf config_name = STRBUF_INIT;
+			strbuf_addf(&config_name, "remote.%s.negotiationInclude", remote->name);
+			warning(_("ignoring %s because the protocol does not support it"),
+				config_name.buf);
+			strbuf_release(&config_name);
+		}
+	}
 }
 
 static struct transport *prepare_transport(struct remote *remote, int deepen,
@@ -1631,6 +1709,8 @@ static struct transport *prepare_transport(struct remote *remote, int deepen,
 		set_option(transport, TRANS_OPT_LIST_OBJECTS_FILTER, spec);
 		set_option(transport, TRANS_OPT_FROM_PROMISOR, "1");
 	}
+	if (strict_negotiation_tips)
+		prepare_negotiation_include(transport, remote);
 	if (negotiation_restrict.nr) {
 		if (transport->smart_options)
 			add_negotiation_tips(&negotiation_restrict,
@@ -1655,27 +1735,8 @@ static struct transport *prepare_transport(struct remote *remote, int deepen,
 			strbuf_release(&config_name);
 		}
 	}
-	if (negotiation_include.nr) {
-		if (transport->smart_options)
-			add_negotiation_tips(&negotiation_include,
-					     &transport->smart_options->negotiation_include_tips,
-					     "--negotiation-include");
-		else
-			warning(_("ignoring %s because the protocol does not support it"),
-				"--negotiation-include");
-	} else if (remote->negotiation_include.nr) {
-		if (transport->smart_options) {
-			add_negotiation_tips(&remote->negotiation_include,
-					     &transport->smart_options->negotiation_include_tips,
-					     "--negotiation-include");
-		} else {
-			struct strbuf config_name = STRBUF_INIT;
-			strbuf_addf(&config_name, "remote.%s.negotiationInclude", remote->name);
-			warning(_("ignoring %s because the protocol does not support it"),
-				config_name.buf);
-			strbuf_release(&config_name);
-		}
-	}
+	if (!strict_negotiation_tips)
+		prepare_negotiation_include(transport, remote);
 	return transport;
 }
 
@@ -2855,6 +2916,7 @@ int cmd_fetch(int argc,
 		trace2_region_enter("fetch", "negotiate-only", the_repository);
 		if (!remote)
 			die(_("must supply remote when using --negotiate-only"));
+		strict_negotiation_tips = 1;
 		gtransport = prepare_transport(remote, 1, &filter_options);
 
 		if (!gtransport->smart_options) {

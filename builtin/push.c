@@ -69,6 +69,20 @@ static struct push_cas_option cas;
 static struct refspec rs;
 
 static struct string_list push_options_config = STRING_LIST_INIT_DUP;
+static struct string_list negotiation_restrict = STRING_LIST_INIT_DUP;
+static struct string_list negotiation_include = STRING_LIST_INIT_DUP;
+
+static void replace_negotiation_config(struct string_list *config,
+				       const struct string_list *command_line)
+{
+	struct string_list_item *item;
+
+	if (!command_line->nr)
+		return;
+	string_list_clear(config, 0);
+	for_each_string_list_item(item, command_line)
+		string_list_append(config, item->string);
+}
 
 static void refspec_append_mapped(struct refspec *refspec, const char *ref,
 				  struct remote *remote, struct ref *matched)
@@ -425,6 +439,7 @@ static int do_push(int flags,
 		   struct remote *remote)
 {
 	int errs;
+	int push_negotiate = 0;
 	struct strvec *url;
 	struct refspec *push_refspec = &rs;
 
@@ -438,10 +453,20 @@ static int do_push(int flags,
 			setup_default_push_refspecs(&flags, remote);
 	}
 	errs = 0;
+	replace_negotiation_config(&remote->negotiation_restrict,
+				   &negotiation_restrict);
+	replace_negotiation_config(&remote->negotiation_include,
+				   &negotiation_include);
+	repo_config_get_bool(the_repository, "push.negotiate", &push_negotiate);
+	push_negotiate |= !!(negotiation_restrict.nr || negotiation_include.nr);
 	url = push_url_of_remote(remote);
 	for (size_t i = 0; i < url->nr; i++) {
 		struct transport *transport =
 			transport_get(remote, url->v[i]);
+		transport->push_negotiate = push_negotiate;
+		transport->negotiation_hints_explicit =
+			(negotiation_restrict.nr ? PUSH_NEGOTIATION_RESTRICT_EXPLICIT : 0) |
+			(negotiation_include.nr ? PUSH_NEGOTIATION_INCLUDE_EXPLICIT : 0);
 		if (flags & TRANSPORT_PUSH_OPTIONS)
 			transport->push_options = push_options;
 		if (push_with_options(transport, push_refspec, flags))
@@ -626,6 +651,12 @@ static int push_multiple(struct string_list *list,
 	for (i = 0; i < push_options->nr; i++)
 		strvec_pushf(&argv, "--push-option=%s",
 			     push_options->items[i].string);
+	for (i = 0; i < negotiation_restrict.nr; i++)
+		strvec_pushf(&argv, "--negotiation-restrict=%s",
+			     negotiation_restrict.items[i].string);
+	for (i = 0; i < negotiation_include.nr; i++)
+		strvec_pushf(&argv, "--negotiation-include=%s",
+			     negotiation_include.items[i].string);
 
 	for (i = 0; i < cas.nr; i++) {
 		if (cas.entry[i].use_tracking) {
@@ -739,6 +770,11 @@ int cmd_push(int argc,
 				PARSE_OPT_OPTARG, option_parse_push_signed),
 		OPT_BIT(0, "atomic", &flags, N_("request atomic transaction on remote side"), TRANSPORT_PUSH_ATOMIC),
 		OPT_STRING_LIST('o', "push-option", &push_options_cmdline, N_("server-specific"), N_("option to transmit")),
+		OPT_STRING_LIST(0, "negotiation-restrict", &negotiation_restrict, N_("revision"),
+				N_("restrict negotiation to commits reachable from this revision")),
+		OPT_ALIAS(0, "negotiation-tip", "negotiation-restrict"),
+		OPT_STRING_LIST(0, "negotiation-include", &negotiation_include, N_("revision"),
+				N_("always advertise this revision during negotiation")),
 		OPT_IPVERSION(&family),
 		OPT_END()
 	};
@@ -887,6 +923,8 @@ int cmd_push(int argc,
 
 	string_list_clear(&push_options_cmdline, 0);
 	string_list_clear(&push_options_config, 0);
+	string_list_clear(&negotiation_restrict, 0);
+	string_list_clear(&negotiation_include, 0);
 	string_list_clear(&remote_group, 0);
 	clear_cas_option(&cas);
 
