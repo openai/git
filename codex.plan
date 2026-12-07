@@ -26,6 +26,7 @@
 	topic = refs/heads/dr/codex/reuse-packfile-uri
 	topic = refs/heads/tb/codex/windows-bundled-bash
 	topic = refs/heads/tb/codex/serialize-expensive-tests
+	topic = refs/heads/tb/codex/windows-longpaths
 
 [branch "tb/codex/automation"]
 	remote = .
@@ -193,4 +194,11 @@
 	source-ref = refs/heads/tb/codex/serialize-expensive-tests
 	source-tip = 464b6a6425867995788de62bac5dd0903f0e87e5
 	source-base = eacee88cf8a27cb141c64433465da2542806facf
+	merge = refs/heads/master
+
+[branch "tb/codex/windows-longpaths"]
+	remote = .
+	source-ref = refs/heads/tb/codex/windows-longpaths
+	source-tip = ca85271f7ee87b05fb020ca881adfb77de5dd555
+	source-base = 566b6997dd4710b625c0882cf10a7443bf52d183
 	merge = refs/heads/master
