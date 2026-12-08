@@ -107,3 +107,39 @@ void test_hash__zero_tree_literal(void)
 		"4b825dc642cb6eb9a060e54bf8d69288fbee4904",
 		"6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321");
 }
+
+void test_hash__block_sha1_checksums(void)
+{
+#ifdef SHA1_BLK_UNSAFE
+	unsigned char data[257], expect[GIT_SHA1_RAWSZ], actual[GIT_SHA1_RAWSZ];
+
+	for (size_t i = 0; i < sizeof(data); i++)
+		data[i] = (unsigned char)i;
+
+	/* Cover both padding boundaries, unaligned blocks and partial updates. */
+	for (size_t len = 0; len < sizeof(data); len++) {
+		struct git_hash_ctx primary;
+		blk_SHA_CTX ctx, portable;
+		size_t split = len / 3;
+
+		git_hash_init(&primary, &hash_algos[GIT_HASH_SHA1]);
+		git_hash_update(&primary, data + 1, len);
+		git_hash_final(expect, &primary);
+
+		blk_SHA1_Init(&ctx);
+		blk_SHA1_Update(&ctx, data + 1, split);
+		portable = ctx;
+		portable.use_hw = 0;
+
+		blk_SHA1_Update(&ctx, data + 1 + split, len - split);
+		blk_SHA1_Final(actual, &ctx);
+		cl_assert(!memcmp(expect, actual, sizeof(expect)));
+
+		blk_SHA1_Update(&portable, data + 1 + split, len - split);
+		blk_SHA1_Final(actual, &portable);
+		cl_assert(!memcmp(expect, actual, sizeof(expect)));
+	}
+#else
+	cl_skip();
+#endif
+}
