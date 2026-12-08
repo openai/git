@@ -525,6 +525,18 @@ jobs:
             env "${git_env[@]}" "$git_binary" credential-manager --version
           fi
 
+          grep -Fx 'SHA-1: SHA1_DC' <<<"$build_options"
+          case "$TARGET_PLATFORM" in
+          macOS) checksum=SHA1_APPLE_UNSAFE ;;
+          *) checksum=SHA1_BLK_UNSAFE ;;
+          esac
+          grep -Fx "non-collision-detecting-SHA-1: $checksum" <<<"$build_options"
+          (
+            cd dugite-native/git/t
+            ./unit-tests/bin/unit-tests -r hash
+            ./t0013-sha1dc.sh
+          )
+
           env "${git_env[@]}" "$git_binary" init --quiet "$smoke/repo"
           echo test >"$smoke/repo/file"
           env "${git_env[@]}" "$git_binary" -C "$smoke/repo" add file
