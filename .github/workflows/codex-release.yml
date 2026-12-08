@@ -224,13 +224,16 @@ jobs:
             mingit_sha256: e3ea2944cea4b3fabcd69c7c1669ef69b1b66c05ac7806d81224d0abad2dec31
 
     steps:
-      - name: Check out the manifest helper from the recipe
+      - name: Check out the release helpers from the recipe
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: openai/git
           ref: ${{ inputs.recipe_sha || github.sha }}
           path: release-tooling
-          sparse-checkout: .github/workflows/git-release-manifest.sh
+          sparse-checkout: |
+            .github/workflows/git-release-manifest.sh
+            .github/workflows/codex-build-zlib-ng.sh
+            .github/workflows/zlib-ng-init.patch
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -285,6 +288,7 @@ jobs:
             automake \
             build-essential \
             ca-certificates \
+            cmake \
             curl \
             gettext \
             jq \
@@ -357,6 +361,11 @@ jobs:
             dependencies.json >"$updated"
           mv "$updated" dependencies.json
 
+      - name: Build zlib-ng for POSIX Git
+        if: matrix.target_platform != 'win32'
+        shell: bash
+        run: bash release-tooling/.github/workflows/codex-build-zlib-ng.sh
+
       # Build an instrumented Git, run a representative local workload, then
       # rebuild with its profile. Keep Git's optional Rust library disabled
       # until its Makefile can direct Cargo at these targets.
@@ -404,6 +413,11 @@ jobs:
             cygpath -w "$GITHUB_WORKSPACE/windows-sdk/$directory" >>"$GITHUB_PATH"
           done
           printf 'MSYSTEM=MINGW64\nLC_CTYPE=C.UTF-8\n' >>"$GITHUB_ENV"
+
+      - name: Build zlib-ng with the Git for Windows SDK
+        if: matrix.target_platform == 'win32'
+        shell: bash
+        run: bash release-tooling/.github/workflows/codex-build-zlib-ng.sh
 
       # Dugite Native compiles its Git submodule on macOS and Linux. On
       # Windows it starts from MinGit, so replace MinGit's Git programs with
@@ -522,6 +536,7 @@ jobs:
           build_options="$(env "${git_env[@]}" "$git_binary" --version --build-options)"
           printf '%s\n' "$build_options"
           grep -F "built from commit: $SOURCE_SHA" <<<"$build_options"
+          grep -F 'zlib-ng: ' <<<"$build_options"
           env "${git_env[@]}" "$git_binary" lfs version
           if test "$HAS_GCM" = true
           then
@@ -537,6 +552,10 @@ jobs:
             commit --quiet -m initial
           test -z "$(env "${git_env[@]}" "$git_binary" -C "$smoke/repo" status --porcelain)"
 
+          # Check that the runner's stock Git can read a pack we write.
+          env "${git_env[@]}" "$git_binary" -C "$smoke/repo" repack -ad
+          git -C "$smoke/repo" fsck --strict
+
       - name: Package with Dugite Native
         shell: bash
         working-directory: dugite-native
@@ -547,6 +566,9 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
+          # Ship the exact sources and license of the statically linked library.
+          mkdir -p /tmp/build/git/share/doc/zlib-ng
+          cp "$OPENAI_ZLIB_NG"/doc/* /tmp/build/git/share/doc/zlib-ng/
           script/package.sh
 
           for extension in tar.gz lzma
