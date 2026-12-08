@@ -37,6 +37,8 @@ struct options {
 	char *deepen_since;
 	struct string_list deepen_not;
 	struct string_list push_options;
+	struct string_list negotiation_restrict;
+	struct string_list negotiation_include;
 	char *filter;
 	unsigned progress : 1,
 		check_self_contained_and_connected : 1,
@@ -55,11 +57,28 @@ struct options {
 		refetch : 1,
 		atomic : 1,
 		object_format : 1,
+		negotiation_hints_explicit : 2,
 		force_if_includes : 1;
 	const struct git_hash_algo *hash_algo;
 };
 static struct options options;
 static struct string_list cas_options = STRING_LIST_INIT_DUP;
+
+static int append_quoted_option(struct string_list *list, const char *value)
+{
+	struct strbuf unquoted = STRBUF_INIT;
+
+	if (*value != '"') {
+		string_list_append(list, value);
+		return 0;
+	}
+	if (unquote_c_style(&unquoted, value, NULL) < 0) {
+		strbuf_release(&unquoted);
+		return -1;
+	}
+	string_list_append_nodup(list, strbuf_detach(&unquoted, NULL));
+	return 0;
+}
 
 static int set_option(const char *name, size_t namelen, const char *value)
 {
@@ -184,16 +203,21 @@ static int set_option(const char *name, size_t namelen, const char *value)
 		else
 			return -1;
 		return 0;
+	} else if (namelen == strlen("negotiation-hints-explicit") &&
+		   !strncmp(name, "negotiation-hints-explicit", namelen)) {
+		if (value[0] < '0' || value[0] > '3' || value[1])
+			return -1;
+		options.negotiation_hints_explicit = value[0] - '0';
+		return 0;
+	} else if (namelen == strlen("negotiation-restrict") &&
+		   !strncmp(name, "negotiation-restrict", namelen)) {
+		return append_quoted_option(&options.negotiation_restrict, value);
+	} else if (namelen == strlen("negotiation-include") &&
+		   !strncmp(name, "negotiation-include", namelen)) {
+		return append_quoted_option(&options.negotiation_include, value);
 	} else if (!strncmp(name, "push-option", namelen)) {
-		if (*value != '"')
-			string_list_append(&options.push_options, value);
-		else {
-			struct strbuf unquoted = STRBUF_INIT;
-			if (unquote_c_style(&unquoted, value, NULL) < 0)
-				die(_("invalid quoting in push-option value: '%s'"), value);
-			string_list_append_nodup(&options.push_options,
-						 strbuf_detach(&unquoted, NULL));
-		}
+		if (append_quoted_option(&options.push_options, value) < 0)
+			die(_("invalid quoting in push-option value: '%s'"), value);
 		return 0;
 	} else if (!strncmp(name, "family", namelen)) {
 		if (!strcmp(value, "ipv4"))
@@ -1399,6 +1423,15 @@ static int push_git(struct discovery *heads, const char **specs)
 	for (i = 0; i < options.push_options.nr; i++)
 		strvec_pushf(&args, "--push-option=%s",
 			     options.push_options.items[i].string);
+	for (i = 0; i < options.negotiation_restrict.nr; i++)
+		strvec_pushf(&args, "--negotiation-restrict=%s",
+			     options.negotiation_restrict.items[i].string);
+	for (i = 0; i < options.negotiation_include.nr; i++)
+		strvec_pushf(&args, "--negotiation-include=%s",
+			     options.negotiation_include.items[i].string);
+	if (options.negotiation_restrict.nr || options.negotiation_include.nr)
+		strvec_pushf(&args, "--negotiation-hints-explicit=%u",
+			     (unsigned int)options.negotiation_hints_explicit);
 	strvec_push(&args, options.progress ? "--progress" : "--no-progress");
 	for_each_string_list_item(cas_option, &cas_options)
 		strvec_push(&args, cas_option->string);
@@ -1583,6 +1616,8 @@ int cmd_main(int argc, const char **argv)
 	options.thin = 1;
 	string_list_init_dup(&options.deepen_not);
 	string_list_init_dup(&options.push_options);
+	string_list_init_dup(&options.negotiation_restrict);
+	string_list_init_dup(&options.negotiation_include);
 
 	/*
 	 * Just report "remote-curl" here (folding all the various aliases
@@ -1673,6 +1708,8 @@ int cmd_main(int argc, const char **argv)
 	ret = 0;
 cleanup:
 	strbuf_release(&buf);
+	string_list_clear(&options.negotiation_restrict, 0);
+	string_list_clear(&options.negotiation_include, 0);
 
 	return ret;
 }

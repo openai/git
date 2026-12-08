@@ -1,6 +1,13 @@
 #include "git-compat-util.h"
 #include "noop.h"
+#include "../commit.h"
 #include "../fetch-negotiator.h"
+#include "../oidset.h"
+
+struct noop_data {
+	struct oidset sent;
+	struct oidset acked;
+};
 
 static void known_common(struct fetch_negotiator *n UNUSED,
 			 struct commit *c UNUSED)
@@ -19,25 +26,33 @@ static const struct object_id *next(struct fetch_negotiator *n UNUSED)
 	return NULL;
 }
 
-static int ack(struct fetch_negotiator *n UNUSED, struct commit *c UNUSED)
+static int ack(struct fetch_negotiator *n, struct commit *c)
 {
-	/*
-	 * This negotiator does not emit any commits, so there is no commit to
-	 * be acknowledged. If there is any ack, there is a bug.
-	 */
-	BUG("ack with noop negotiator, which does not emit any commits");
-	return 0;
+	struct noop_data *data = n->data;
+
+	if (!data || !oidset_contains(&data->sent, &c->object.oid))
+		BUG("ack for a commit not sent by the noop negotiator");
+	return oidset_insert(&data->acked, &c->object.oid);
 }
 
-static void have_sent(struct fetch_negotiator *n UNUSED,
-		      struct commit *c UNUSED)
+static void have_sent(struct fetch_negotiator *n, struct commit *c)
 {
-	/* nothing to do */
+	struct noop_data *data = n->data;
+
+	if (!data)
+		n->data = data = xcalloc(1, sizeof(*data));
+	oidset_insert(&data->sent, &c->object.oid);
 }
 
-static void release(struct fetch_negotiator *n UNUSED)
+static void release(struct fetch_negotiator *n)
 {
-	/* nothing to release */
+	struct noop_data *data = n->data;
+
+	if (!data)
+		return;
+	oidset_clear(&data->sent);
+	oidset_clear(&data->acked);
+	FREE_AND_NULL(n->data);
 }
 
 void noop_negotiator_init(struct fetch_negotiator *negotiator)
@@ -48,5 +63,6 @@ void noop_negotiator_init(struct fetch_negotiator *negotiator)
 	negotiator->ack = ack;
 	negotiator->have_sent = have_sent;
 	negotiator->release = release;
+	negotiator->limit_work = 0;
 	negotiator->data = NULL;
 }

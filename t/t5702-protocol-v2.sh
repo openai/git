@@ -912,6 +912,206 @@ test_expect_success 'file:// --negotiate-only' '
 	test_grep "$COMMON" out
 '
 
+pack_offset () {
+	git -C "$1" verify-pack -v "$PWD/$2" |
+	awk -v oid="$3" '$1 == oid { print $5 }'
+}
+
+deep_pack_access_between_rounds () {
+	awk -v offset="$2" '
+		/fetch< (NAK|ACK)/ { after_reply=1; next }
+		after_reply && /fetch> command=fetch/ { exit }
+		after_reply && $NF == offset { print }
+	' "$1"
+}
+
+test_expect_success 'negotiate-only does not search history after a NAK before any ACK' '
+	git init guard-server &&
+	test_commit_bulk -C guard-server --id=trunk 100 &&
+	git clone --no-local guard-server guard-client &&
+	base=$(git -C guard-client rev-parse HEAD) &&
+	deep=$(git -C guard-client rev-parse HEAD~64) &&
+	idx=$(echo guard-client/.git/objects/pack/*.idx) &&
+	offset=$(pack_offset guard-client "$idx" "$deep") &&
+	test -n "$offset" &&
+	test_commit_bulk -C guard-client --id=private 16 &&
+	test_when_finished "rm -f guard.trace guard.acks guard.deep" &&
+	GIT_TRACE_PACKET="$PWD/guard.trace" \
+	GIT_TRACE_PACK_ACCESS="$PWD/guard.trace" \
+		git -C guard-client -c protocol.version=2 \
+		-c core.commitGraph=false -c fetch.negotiationAlgorithm=consecutive \
+		fetch --negotiate-only --negotiation-restrict=HEAD \
+		"file://$PWD/guard-server" >guard.acks &&
+	test_grep "fetch< NAK" guard.trace &&
+	test_grep "fetch< ACK $base" guard.trace &&
+	deep_pack_access_between_rounds guard.trace "$offset" >guard.deep &&
+	test_must_be_empty guard.deep &&
+	test_grep "$base" guard.acks
+'
+
+test_expect_success 'an ACK for a newer include does not search unparsed history' '
+	git init ahead-server &&
+	test_commit_bulk -C ahead-server --id=trunk 100 &&
+	git clone --no-local ahead-server ahead-client &&
+	master=$(git -C ahead-client rev-parse HEAD) &&
+	base=$(git -C ahead-client rev-parse HEAD~40) &&
+	deep=$(git -C ahead-client rev-parse HEAD~90) &&
+	idx=$(echo ahead-client/.git/objects/pack/*.idx) &&
+	offset=$(pack_offset ahead-client "$idx" "$deep") &&
+	test -n "$offset" &&
+	git -C ahead-client checkout -b topic "$base" &&
+	test_commit_bulk -C ahead-client --id=private 16 &&
+	GIT_TRACE_PACKET="$PWD/ahead.trace" \
+	GIT_TRACE_PACK_ACCESS="$PWD/ahead.trace" \
+		git -C ahead-client -c protocol.version=2 \
+		-c core.commitGraph=false -c fetch.negotiationAlgorithm=consecutive \
+		fetch --negotiate-only --negotiation-restrict=HEAD \
+		--negotiation-include="$master" origin >ahead.acks &&
+	test_grep "$master" ahead.acks &&
+	test_grep "$base" ahead.acks &&
+	deep_pack_access_between_rounds ahead.trace "$offset" >ahead.deep &&
+	test_must_be_empty ahead.deep
+'
+
+test_expect_success 'a NAKed include does not hide shared history and is sent once' '
+	setup_negotiate_only nak-server "file://$PWD/nak-server" &&
+	test_commit_bulk -C client --id=private 20 &&
+	git -C nak-server rev-list HEAD >nak.server &&
+	include=$(git -C client rev-parse HEAD~3) &&
+	for algorithm in consecutive skipping
+	do
+		rm -f nak.trace &&
+		GIT_TRACE_PACKET="$PWD/nak.trace" git -C client -c protocol.version=2 \
+			-c fetch.negotiationAlgorithm="$algorithm" fetch --negotiate-only \
+			--negotiation-restrict=HEAD --negotiation-include="$include" \
+			origin >nak.acks &&
+		test -s nak.acks &&
+		while read ack
+		do
+			test_grep "$ack" nak.server || return 1
+		done <nak.acks &&
+		test_grep "fetch> have $include" nak.trace >nak.includes &&
+		test_line_count = 1 nak.includes || return 1
+	done
+'
+
+test_expect_success 'noop accepts an ACK for an included HAVE' '
+	setup_negotiate_only noop-server "file://$PWD/noop-server" &&
+	base=$(git -C noop-server rev-parse HEAD) &&
+	git -C client -c protocol.version=2 -c fetch.negotiationAlgorithm=noop \
+		fetch --negotiate-only --negotiation-restrict=HEAD \
+		--negotiation-include="$base" origin >noop.acks &&
+	test_grep "$base" noop.acks
+'
+
+test_expect_success 'an annotated include is peeled to its commit' '
+	setup_negotiate_only tag-server "file://$PWD/tag-server" &&
+	base=$(git -C tag-server rev-parse HEAD) &&
+	git -C client tag -a -m hint hint "$base" &&
+	tag=$(git -C client rev-parse hint) &&
+	GIT_TRACE_PACKET="$PWD/tag.trace" git -C client -c protocol.version=2 \
+		fetch --negotiate-only --negotiation-restrict=HEAD \
+		--negotiation-include=hint origin >tag.acks &&
+	test_grep "fetch> have $base" tag.trace &&
+	test_grep ! "fetch> have $tag" tag.trace &&
+	test_grep "$base" tag.acks
+'
+
+test_expect_success 'negotiate-only rejects missing or non-commit hints' '
+	setup_negotiate_only include-server "file://$PWD/include-server" &&
+	blob=$(git -C client rev-parse HEAD:three.t) &&
+	git -C client tag -a -m blob blob-tag "$blob" &&
+	for option in negotiation-restrict negotiation-include
+	do
+		for hint in missing-ref "$blob" blob-tag
+		do
+			test_must_fail git -C client -c protocol.version=2 fetch \
+				--negotiate-only --negotiation-restrict=HEAD \
+				--$option="$hint" origin 2>include.err &&
+			test_grep -- "--$option=$hint does not name a" include.err || return 1
+		done
+	done
+'
+
+test_expect_success 'negotiate-only has a total HAVE budget before an ACK' '
+	git init budget-server &&
+	test_commit -C budget-server server &&
+	git init budget-client &&
+	test_commit_bulk -C budget-client --id=budget 6000 &&
+	git -C budget-client remote add origin "file://$PWD/budget-server" &&
+	GIT_TRACE_PACKET="$PWD/budget.trace" git -C budget-client \
+		-c protocol.version=2 -c fetch.negotiationAlgorithm=consecutive \
+		fetch --negotiate-only --negotiation-restrict=HEAD origin >budget.acks &&
+	test_must_be_empty budget.acks &&
+	grep -c "fetch> have " budget.trace >budget.count &&
+	echo 4096 >expect &&
+	test_cmp expect budget.count
+'
+
+test_expect_success 'skipping stops at the negotiate-only work budget' '
+	GIT_TRACE2_EVENT="$PWD/budget.skipping.event" git -C budget-client \
+		-c protocol.version=2 -c fetch.negotiationAlgorithm=skipping \
+		fetch --negotiate-only --negotiation-restrict=HEAD origin >budget.skipping.acks &&
+	test_must_be_empty budget.skipping.acks &&
+	test_grep '\''"key":"work_units".*"value":"16384"'\'' budget.skipping.event
+'
+
+test_expect_success 'a large merge fan-out stops at the work budget' '
+	parent=$(git -C budget-client rev-parse HEAD) &&
+	tree=$(git -C budget-client rev-parse HEAD^{tree}) &&
+	{
+		echo "tree $tree" &&
+		test_seq 1 17000 | sed "s/.*/parent $parent/" &&
+		echo "author $(git -C budget-client var GIT_AUTHOR_IDENT)" &&
+		echo "committer $(git -C budget-client var GIT_COMMITTER_IDENT)" &&
+		echo &&
+		echo fanout
+	} >fanout.commit &&
+	fanout=$(git -C budget-client hash-object -t commit -w --stdin <fanout.commit) &&
+	GIT_TRACE2_EVENT="$PWD/budget.fanout.event" git -C budget-client \
+		-c protocol.version=2 -c fetch.negotiationAlgorithm=consecutive \
+		fetch --negotiate-only --negotiation-restrict="$fanout" origin >budget.fanout.acks &&
+	test_must_be_empty budget.fanout.acks &&
+	test_grep '\''"key":"work_units".*"value":"16384"'\'' budget.fanout.event
+'
+
+test_expect_success 'skipping charges priority queue scans to the work budget' '
+	git -C budget-client rev-list --max-count=300 HEAD |
+		awk '\''{ printf "update refs/heads/queue-%04d %s\n", NR, $1 }'\'' >queue.refs &&
+	git -C budget-client update-ref --stdin <queue.refs &&
+	parent=$(git -C budget-client rev-parse HEAD~299) &&
+	tree=$(git -C budget-client rev-parse HEAD^{tree}) &&
+	{
+		echo "tree $tree" &&
+		test_seq 1 1024 | sed "s/.*/parent $parent/" &&
+		echo "author Review <review@example.com> 2000000000 +0000" &&
+		echo "committer Review <review@example.com> 2000000000 +0000" &&
+		echo &&
+		echo scan
+	} >scan.commit &&
+	scan=$(git -C budget-client hash-object -t commit -w --stdin <scan.commit) &&
+	GIT_TRACE_PACKET="$PWD/scan.trace" GIT_TRACE2_EVENT="$PWD/scan.event" \
+		git -C budget-client -c protocol.version=2 \
+		-c fetch.negotiationAlgorithm=skipping fetch --negotiate-only \
+		--negotiation-restrict="refs/heads/queue-*" \
+		--negotiation-restrict="$scan" origin >scan.acks &&
+	test_must_be_empty scan.acks &&
+	grep -c "fetch> have " scan.trace >scan.count &&
+	echo 1 >expect &&
+	test_cmp expect scan.count &&
+	test_grep '\''"key":"work_units".*"value":"16384"'\'' scan.event
+'
+
+test_expect_success 'negotiate-only rejects too many restriction roots' '
+	{
+		echo '\''[remote "origin"]'\'' &&
+		test_seq 1 4097 | sed '\''s/.*/negotiationRestrict = HEAD/'\''
+	} >>budget-client/.git/config &&
+	test_expect_code 2 git -C budget-client -c protocol.version=2 \
+		fetch --negotiate-only origin 2>budget.roots.err &&
+	test_grep "too many --negotiation-restrict tips" budget.roots.err
+'
+
 test_expect_success 'file:// --negotiate-only with protocol v0' '
 	SERVER="server" &&
 	URI="file://$(pwd)/server" &&

@@ -14,6 +14,7 @@ git push [--all | --branches | --mirror | --tags] [--follow-tags] [--atomic] [-n
 	 [-u | --set-upstream] [-o <string> | --push-option=<string>]
 	 [--[no-]signed | --signed=(true|false|if-asked)]
 	 [--force-with-lease[=<refname>[:<expect>]] [--force-if-includes]]
+	 [--negotiation-restrict=<revision>] [--negotiation-include=<revision>]
 	 [--no-verify] [<repository> [<refspec>...]]
 
 DESCRIPTION
@@ -220,6 +221,30 @@ linkgit:git-receive-pack[1] for the details on the receiving end.
 	When no `--push-option=<option>` is given from the command
 	line, the values of configuration variable `push.pushOption`
 	are used instead.
+
+`--negotiation-restrict=(<commit>|<glob>)`::
+`--negotiation-tip=(<commit>|<glob>)`::
+	Restrict push negotiation to commits reachable from the given revision.
+	Use this option more than once to select multiple tips. Without this
+	option, Git starts from the tips being pushed, or from
+	`remote.<name>.negotiationRestrict` if that setting is present.
+	`--negotiation-tip` is a synonym for `--negotiation-restrict`.
+
+`--negotiation-include=(<commit>|<glob>)`::
+	Send the given commit in the first negotiation round, in addition to
+	commits selected by the negotiation algorithm. Use this option more
+	than once to include multiple tips. Without this option, Git uses
+	`remote.<name>.negotiationInclude` if that setting is present.
++
+Both options enable push negotiation, even if `push.negotiate` is `false`.
+Each command-line list replaces the corresponding remote configuration list.
+The arguments can be commit hashes, ref names, or ref-name globs.
+Git resolves annotated tags to commits. If negotiation is needed, an invalid
+explicit hint stops the push. Negotiation accepts at most 4,096 restriction
+tips. It stops after at most 4,096 HAVEs or 16,384 combined queue and parent
+operations. Each queue insertion, removal, comparison, and parent check
+counts as one operation;
+the push can continue with the common commits found before that limit.
 
 `--receive-pack=<git-receive-pack>`::
 `--exec=<git-receive-pack>`::

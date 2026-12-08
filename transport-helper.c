@@ -1004,9 +1004,33 @@ static int push_update_refs_status(struct helper_data *data,
 	return 0;
 }
 
-static void set_common_push_options(struct transport *transport,
-				   const char *name, int flags)
+static int push_has_non_deletion_update(const struct ref *remote_refs, int flags)
 {
+	const struct ref *ref;
+
+	if (flags & TRANSPORT_PUSH_DRY_RUN)
+		return 0;
+	for (ref = remote_refs; ref; ref = ref->next) {
+		if ((!ref->peer_ref && !(flags & TRANSPORT_PUSH_MIRROR)) || ref->deletion)
+			continue;
+		switch (ref->status) {
+		case REF_STATUS_NONE:
+		case REF_STATUS_OK:
+		case REF_STATUS_EXPECTING_REPORT:
+			return 1;
+		default:
+			continue;
+		}
+	}
+	return 0;
+}
+
+static void set_common_push_options(struct transport *transport,
+				   const char *name, const struct ref *remote_refs,
+				   int flags)
+{
+	struct string_list_item *item;
+
 	if (flags & TRANSPORT_PUSH_DRY_RUN) {
 		if (set_helper_option(transport, "dry-run", "true") != 0)
 			die(_("helper %s does not support dry-run"), name);
@@ -1028,10 +1052,33 @@ static void set_common_push_options(struct transport *transport,
 			    name, TRANS_OPT_FORCE_IF_INCLUDES);
 
 	if (flags & TRANSPORT_PUSH_OPTIONS) {
-		struct string_list_item *item;
 		for_each_string_list_item(item, transport->push_options)
 			if (set_helper_option(transport, "push-option", item->string) != 0)
 				die(_("helper %s does not support 'push-option'"), name);
+	}
+
+	if (transport->push_negotiate && push_has_non_deletion_update(remote_refs, flags)) {
+		if (transport->negotiation_hints_explicit) {
+			char explicit_mask[2];
+
+			xsnprintf(explicit_mask, sizeof(explicit_mask), "%u",
+				  (unsigned int)transport->negotiation_hints_explicit);
+			if (set_helper_option(transport, "negotiation-hints-explicit", explicit_mask) < 0)
+				die(_("helper %s rejected 'negotiation-hints-explicit'"), name);
+		}
+		for_each_string_list_item(item, &transport->remote->negotiation_restrict)
+			if (set_helper_option(transport, "negotiation-restrict", item->string))
+				die(_("helper %s cannot enforce 'negotiation-restrict'; refusing unrestricted negotiation"), name);
+		for_each_string_list_item(item, &transport->remote->negotiation_include) {
+			int ret = set_helper_option(transport, "negotiation-include", item->string);
+
+			if (ret < 0)
+				die(_("helper %s rejected 'negotiation-include'"), name);
+			if (ret > 0) {
+				warning(_("helper %s does not support 'negotiation-include'; proceeding without it"), name);
+				break;
+			}
+		}
 	}
 }
 
@@ -1112,7 +1159,7 @@ static int push_refs_with_push(struct transport *transport,
 
 	for_each_string_list_item(cas_option, &cas_options)
 		set_helper_option(transport, "cas", cas_option->string);
-	set_common_push_options(transport, data->name, flags);
+	set_common_push_options(transport, data->name, remote_refs, flags);
 
 	strbuf_addch(&buf, '\n');
 	sendline(data, &buf);
@@ -1134,7 +1181,7 @@ static int push_refs_with_export(struct transport *transport,
 	if (!data->rs.nr)
 		die(_("remote-helper doesn't support push; refspec needed"));
 
-	set_common_push_options(transport, data->name, flags);
+	set_common_push_options(transport, data->name, remote_refs, flags);
 	if (flags & TRANSPORT_PUSH_FORCE) {
 		if (set_helper_option(transport, "force", "true") != 0)
 			warning(_("helper %s does not support '--force'"), data->name);
