@@ -19,4 +19,14 @@ test_expect_success 'test-sha1 detects shattered pdf' '
 	test_grep 38762cf7f55934b34d179ae6a4c80cadccbb7f0a err
 '
 
+test_lazy_prereq SEPARATE_SHA1 '
+	git version --build-options | grep "^non-collision-detecting-SHA-1:"
+'
+
+test_expect_success SEPARATE_SHA1 'checksum backend computes the ordinary SHA-1' '
+	echo 38762cf7f55934b34d179ae6a4c80cadccbb7f0a >expect &&
+	test-tool sha1-unsafe <"$TEST_DATA/shattered-1.pdf" >actual &&
+	test_cmp expect actual
+'
+
 test_done
