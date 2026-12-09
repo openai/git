@@ -28,6 +28,7 @@
 	topic = refs/heads/tb/codex/serialize-expensive-tests
 	topic = refs/heads/tb/codex/windows-longpaths
 	topic = refs/heads/sl/codex/posix-pack-performance
+	topic = refs/heads/sl/codex/zlib-ng
 
 [branch "tb/codex/automation"]
 	remote = .
@@ -208,5 +209,12 @@
 	remote = .
 	source-ref = refs/heads/sl/codex/posix-pack-performance
 	source-tip = 23808c7d6c7327bd79bcc9fab27d0d81bda588c3
+	source-base = 87e9535b521354fcd3dca3b590d1525875f4ea07
+	merge = refs/heads/tb/codex/windows-bundled-bash
+
+[branch "sl/codex/zlib-ng"]
+	remote = .
+	source-ref = refs/heads/sl/codex/zlib-ng
+	source-tip = 0dfa6257bb3062f909ee512628b642e5434636aa
 	source-base = 87e9535b521354fcd3dca3b590d1525875f4ea07
 	merge = refs/heads/tb/codex/windows-bundled-bash
