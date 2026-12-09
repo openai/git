@@ -27,6 +27,7 @@
 	topic = refs/heads/tb/codex/windows-bundled-bash
 	topic = refs/heads/tb/codex/serialize-expensive-tests
 	topic = refs/heads/tb/codex/windows-longpaths
+	topic = refs/heads/sl/codex/posix-pack-performance
 
 [branch "tb/codex/automation"]
 	remote = .
@@ -202,3 +203,10 @@
 	source-tip = ca85271f7ee87b05fb020ca881adfb77de5dd555
 	source-base = 566b6997dd4710b625c0882cf10a7443bf52d183
 	merge = refs/heads/master
+
+[branch "sl/codex/posix-pack-performance"]
+	remote = .
+	source-ref = refs/heads/sl/codex/posix-pack-performance
+	source-tip = 23808c7d6c7327bd79bcc9fab27d0d81bda588c3
+	source-base = 87e9535b521354fcd3dca3b590d1525875f4ea07
+	merge = refs/heads/tb/codex/windows-bundled-bash
