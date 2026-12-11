@@ -199,29 +199,29 @@ jobs:
             profile_format: LLVM
             llvm_profdata: llvm-profdata
             sdk_repository: git-for-windows/git-sdk-arm64
-            sdk_ref: d674f02bfa219b2799037cc477ad4316937149c1
+            sdk_ref: 1df87f50bf4599028e97d8c18c77abfd2c92385a
             mingw_dir: clangarm64
             mingit_arch: arm64
-            mingit_filename: MinGit-2.55.0.2-arm64.zip
-            mingit_url: https://github.com/git-for-windows/git/releases/download/v2.55.0.windows.2/MinGit-2.55.0.2-arm64.zip
-            mingit_sha256: 0b2b81fdce284efd174cbb51b886ccea2fd271679c4b5c21f07d9e03bae51413
+            mingit_filename: MinGit-2.56.1.2-arm64.zip
+            mingit_url: https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-arm64.zip
+            mingit_sha256: 84ae1d8b39131a6ad363004a3681cc9fa7490ce8eb82bc4f956fa047a2701caf
           - name: Windows x64
             os: windows-2025
             target_platform: win32
             asset_platform: windows
             arch: x64
-            binary: /tmp/build/git/mingw64/bin/git.exe
+            binary: /tmp/build/git/ucrt64/bin/git.exe
             file_pattern: PE32\+.*x86-64
             has_gcm: true
             lto: auto
             profile_format: GCC
             sdk_repository: git-for-windows/git-sdk-64
-            sdk_ref: 7ca76c34e6aa2edcba062582a5338be2b50fe769
-            mingw_dir: mingw64
+            sdk_ref: f68b4e1609a0e7e6e3d086949870ee931ed53320
+            mingw_dir: ucrt64
             mingit_arch: amd64
-            mingit_filename: MinGit-2.55.0.2-64-bit.zip
-            mingit_url: https://github.com/git-for-windows/git/releases/download/v2.55.0.windows.2/MinGit-2.55.0.2-64-bit.zip
-            mingit_sha256: e3ea2944cea4b3fabcd69c7c1669ef69b1b66c05ac7806d81224d0abad2dec31
+            mingit_filename: MinGit-2.56.1.2-64-bit.zip
+            mingit_url: https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip
+            mingit_sha256: e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28
 
     steps:
       - name: Check out the manifest helper from the recipe
@@ -322,7 +322,7 @@ jobs:
           MINGIT_FILENAME: ${{ matrix.mingit_filename }}
           MINGIT_SHA256: ${{ matrix.mingit_sha256 }}
           MINGIT_URL: ${{ matrix.mingit_url }}
-          MINGIT_VERSION: v2.55.0
+          MINGIT_VERSION: v2.56.1
           SOURCE_UPSTREAM_TAG: ${{ needs.version.outputs.upstream_tag }}
         run: |
           set -euo pipefail
@@ -343,6 +343,14 @@ jobs:
             dependencies.json >"$updated"
           mv "$updated" dependencies.json
 
+          # Dugite still installs Git LFS under mingw64 on x64. MinGit
+          # now looks for helpers under ucrt64.
+          if test "$MINGIT_ARCH" = amd64
+          then
+            grep -Fxq '    MINGW_DIR="mingw64"' script/build-win32.sh
+            sed -i 's/^    MINGW_DIR="mingw64"$/    MINGW_DIR="ucrt64"/' script/build-win32.sh
+          fi
+
       # Codex does not configure or invoke GCM on macOS or Linux. The
       # self-contained .NET payload accounts for most of those bundles, while
       # Windows MinGit configures credential.helper=manager and must retain it.
@@ -357,26 +365,8 @@ jobs:
             dependencies.json >"$updated"
           mv "$updated" dependencies.json
 
-      # Build an instrumented Git, run a representative local workload, then
-      # rebuild with its profile. Keep Git's optional Rust library disabled
-      # until its Makefile can direct Cargo at these targets.
-      - name: Build the Dugite Native distribution
-        shell: bash
-        working-directory: dugite-native
-        env:
-          NO_RUST: 1
-          OPENAI_LLVM_PROFDATA: ${{ matrix.llvm_profdata }}
-          OPENAI_LTO: ${{ matrix.lto }}
-          OPENAI_PROFILE: BUILD
-          OPENAI_PROFILE_FORMAT: ${{ matrix.profile_format }}
-          TARGET_PLATFORM: ${{ matrix.target_platform }}
-          TARGET_ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          script/build.sh
-
-      # Match the DLLs in the pinned MinGit runtime. Newer ARM64 SDKs
-      # import libz-1.dll and OpenSSL 4, and x64 has moved to UCRT64.
+      # Use the SDK matching each MinGit archive. Dugite also needs
+      # the SDK's unzip when it unpacks MinGit and Git LFS.
       - name: Check out the pinned Windows SDK
         if: matrix.target_platform == 'win32'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -399,6 +389,24 @@ jobs:
           done
           printf 'MSYSTEM=%s\nLC_CTYPE=C.UTF-8\n' "${MINGW_DIR^^}" >>"$GITHUB_ENV"
 
+      # Build an instrumented Git, run a representative local workload, then
+      # rebuild with its profile. Keep Git's optional Rust library disabled
+      # until its Makefile can direct Cargo at these targets.
+      - name: Build the Dugite Native distribution
+        shell: bash
+        working-directory: dugite-native
+        env:
+          NO_RUST: 1
+          OPENAI_LLVM_PROFDATA: ${{ matrix.llvm_profdata }}
+          OPENAI_LTO: ${{ matrix.lto }}
+          OPENAI_PROFILE: BUILD
+          OPENAI_PROFILE_FORMAT: ${{ matrix.profile_format }}
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          script/build.sh
+
       # Dugite Native compiles its Git submodule on macOS and Linux. On
       # Windows it starts from MinGit, so replace MinGit's Git programs with
       # the build from this repository while retaining the portable runtime.
@@ -418,6 +426,7 @@ jobs:
 
           make_args=(
             "prefix=/$MINGW_DIR"
+            "MINGW_PREFIX=/$MINGW_DIR"
             NO_PERL=YesPlease
             NO_RUST=YesPlease
             NO_TCLTK=YesPlease
@@ -478,6 +487,22 @@ jobs:
             grep -F -- "-fprofile-use=" dugite-native/git/GIT-CFLAGS
           fi
 
+      # Launch the packaged Bash from a native process. Starting it from
+      # the SDK's Bash mixes two MSYS runtimes and can crash on Windows.
+      - name: Smoke-test the bundled Windows shell
+        if: matrix.target_platform == 'win32'
+        shell: pwsh
+        env:
+          MINGW_DIR: ${{ matrix.mingw_dir }}
+        run: |
+          $root = & "$env:GITHUB_WORKSPACE/windows-sdk/usr/bin/cygpath.exe" -w /tmp/build/git
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$root/cmd;$root/$env:MINGW_DIR/bin;$root/usr/bin;$env:SystemRoot/System32;$env:SystemRoot"
+          & "$root/usr/bin/bash.exe" -c 'test -n "$BASH_VERSION"'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$root/cmd/git.exe" -c 'alias.check-bash=!bash --version' check-bash
+          exit $LASTEXITCODE
+
       - name: Smoke-test the native distribution
         shell: bash
         env:
@@ -492,7 +517,6 @@ jobs:
           if test "$TARGET_PLATFORM" = win32
           then
             git_binary=/tmp/build/git/cmd/git.exe
-            /tmp/build/git/usr/bin/bash.exe -c 'test -n "$BASH_VERSION"'
             # The SDK on the runner's PATH can mask missing DLLs.
             git_env=(
               "PATH=/tmp/build/git/cmd:/tmp/build/git/$MINGW_DIR/bin:/tmp/build/git/usr/bin:$(cygpath -S):$(cygpath -W)"
