@@ -28,6 +28,7 @@
 	topic = refs/heads/tb/codex/serialize-expensive-tests
 	topic = refs/heads/tb/codex/windows-longpaths
 	topic = refs/heads/sl/codex/posix-pack-performance
+	topic = refs/heads/tb/codex/mingit-2561
 
 [branch "tb/codex/automation"]
 	remote = .
@@ -210,3 +211,10 @@
 	source-tip = 23808c7d6c7327bd79bcc9fab27d0d81bda588c3
 	source-base = 87e9535b521354fcd3dca3b590d1525875f4ea07
 	merge = refs/heads/tb/codex/windows-bundled-bash
+
+[branch "tb/codex/mingit-2561"]
+	remote = .
+	source-ref = refs/heads/tb/codex/mingit-2561
+	source-tip = 6b657b79020038ecd26753c3e2341c24be0ff772
+	source-base = 23808c7d6c7327bd79bcc9fab27d0d81bda588c3
+	merge = refs/heads/sl/codex/posix-pack-performance
