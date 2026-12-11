@@ -1,4 +1,4 @@
-name: Check the Git 2.56.1 Windows shell
+name: Validate Codex Git 2.56.1 native builds
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ on:
       recipe_sha:
         type: string
         required: true
-        default: 6f83b3cd6c80f11dedf827b50e6b0eb3547c08da
+        default: 6b657b79020038ecd26753c3e2341c24be0ff772
       version:
         type: string
         required: true
@@ -28,8 +28,111 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  publication:
+    name: Verify controller publication
+    runs-on: ubuntu-24.04
+    if: inputs.source_sha == '' && github.event.deleted == false
+    outputs:
+      published: ${{ steps.verify.outputs.published }}
+    steps:
+      - name: Check the published controller output
+        id: verify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+          refs/heads/codex)
+            output_key=codex.output-tip
+            ;;
+          refs/heads/codex-unstable)
+            output_key=codex-unstable.output-tip
+            ;;
+          *)
+            printf 'unexpected release ref: %s\n' "$GITHUB_REF" >&2
+            exit 1
+            ;;
+          esac
+
+          meta=$(gh api \
+            "repos/$GITHUB_REPOSITORY/git/ref/heads/meta" \
+            --jq '.object.sha')
+          recorded=$(gh api \
+            "repos/$GITHUB_REPOSITORY/contents/codex.config?ref=$meta" \
+            -H 'Accept: application/vnd.github.raw+json' |
+            git config --no-includes --file /dev/stdin \
+              --get "$output_key")
+
+          if test "$GITHUB_SHA" = "$recorded"
+          then
+            printf 'published=true\n' >>"$GITHUB_OUTPUT"
+            printf 'Releasing controller-published commit %s.\n' "$GITHUB_SHA"
+          else
+            printf 'published=false\n' >>"$GITHUB_OUTPUT"
+            printf 'Skipping non-controller publication %s.\n' "$GITHUB_SHA"
+          fi
+
+  version:
+    name: Determine version
+    needs: publication
+    if: ${{ !cancelled() && (inputs.source_sha != '' || needs.publication.outputs.published == 'true') }}
+    runs-on: ubuntu-24.04
+    outputs:
+      describe: ${{ steps.version.outputs.describe }}
+      upstream_tag: ${{ inputs.upstream_tag || steps.version.outputs.upstream_tag }}
+      version: ${{ inputs.version || steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: inputs.source_sha == ''
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Derive OpenAI version from git describe
+        if: inputs.source_sha == ''
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          describe="$(git describe \
+            --match 'v[0-9]*' \
+            --exclude 'v*-openai.*' \
+            --long \
+            --always \
+            --abbrev=12 \
+            "$GITHUB_SHA")"
+
+          if [[ "$describe" =~ ^(.+)-([0-9]+)-g([0-9a-f]+)$ ]]
+          then
+            upstream_tag="${BASH_REMATCH[1]}"
+            version="$upstream_tag-openai.${BASH_REMATCH[2]}.g${BASH_REMATCH[3]}"
+          else
+            upstream_tag=
+            version="openai-$describe"
+          fi
+          if test "$GITHUB_REF_NAME" = codex-unstable
+          then version="$version.codex-unstable"
+          fi
+          git check-ref-format "refs/tags/$version"
+          printf 'describe=%s\n' "$describe" | tee -a "$GITHUB_OUTPUT"
+          printf 'upstream_tag=%s\n' "$upstream_tag" | tee -a "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$version" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Validate requested build inputs
+        if: inputs.source_sha != ''
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RECIPE_SHA: ${{ inputs.recipe_sha }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$RECIPE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+
   build:
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
     name: ${{ matrix.name }}
+    needs: version
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -76,37 +179,147 @@ jobs:
             mingit_sha256: e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28
 
     steps:
-      - name: Unpack the verified MinGit archive and test Bash from PowerShell
-        shell: pwsh
-        env:
-          MINGIT_URL: ${{ matrix.mingit_url }}
-          MINGIT_SHA256: ${{ matrix.mingit_sha256 }}
-          MINGW_DIR: ${{ matrix.mingw_dir }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
-          $root = Join-Path $env:RUNNER_TEMP 'build/git'
-          New-Item -Type Directory -Force $root | Out-Null
-          Invoke-WebRequest $env:MINGIT_URL -OutFile MinGit.zip
-          if ((Get-FileHash MinGit.zip).Hash -ne $env:MINGIT_SHA256) { throw 'MinGit SHA-256 mismatch' }
-          tar -xf MinGit.zip -C $root
-          if ($LASTEXITCODE) { throw 'MinGit extraction failed' }
-          Copy-Item "$root/usr/bin/sh.exe" "$root/usr/bin/bash.exe"
-          "TEST_ROOT=$root" >> $env:GITHUB_ENV
-          & "$root/usr/bin/bash.exe" -c 'test -n "$BASH_VERSION" && echo "PowerShell $BASH_VERSION"'
-          "PowerShell with host PATH exit $LASTEXITCODE"
-          $env:PATH = "$root/cmd;$root/$env:MINGW_DIR/bin;$root/usr/bin;$env:SystemRoot/System32;$env:SystemRoot"
-          & "$root/usr/bin/bash.exe" -c 'test -n "$BASH_VERSION" && echo "PowerShell isolated $BASH_VERSION"'
-          "PowerShell with isolated PATH exit $LASTEXITCODE"
-          & "$root/cmd/git.exe" --version
-          if ($LASTEXITCODE) { throw 'MinGit failed' }
-      - name: Run the MinGit shell under the runner shell
+      - name: Check out the manifest helper from the recipe
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: openai/git
+          ref: ${{ inputs.recipe_sha || github.sha }}
+          path: release-tooling
+          sparse-checkout: .github/workflows/git-release-manifest.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # Keep the packaging contract, dependency pins, and platform build logic
+      # aligned with the artifacts already consumed by Codex and GitHub Desktop.
+      - name: Check out Dugite Native
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: dreynaud-oai/dugite-native
+          ref: b6f4473557acb85433fdf9deffe0854a34fd9cc5
+          path: dugite-native
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out this Git revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          path: dugite-native/git
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Give the source an immutable package version
         shell: bash
+        working-directory: dugite-native/git
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          set -eu
-          root=$(cygpath -u "$TEST_ROOT")
-          "$root/usr/bin/bash.exe" -c 'echo "runner $BASH_VERSION"' || echo "runner bash exit $?"
-          env -i PATH="$root/usr/bin:$(cygpath -S):$(cygpath -W)" SYSTEMROOT="$SYSTEMROOT" "$root/usr/bin/bash.exe" -c 'echo "clean $BASH_VERSION"' || echo "clean bash exit $?"
+          git \
+            -c 'user.name=github-actions[bot]' \
+            -c 'user.email=41898282+github-actions[bot]@users.noreply.github.com' \
+            tag -a "$VERSION" -m "$VERSION"
+
+      - name: Install OpenAI build configuration
+        shell: bash
+        working-directory: dugite-native/git
+        run: cp config.mak.openai config.mak
+
+      # Match Dugite Native's compatibility choice for its macOS x64 build.
+      - name: Select Xcode 16.4
+        if: matrix.target_platform == 'macOS' && matrix.arch == 'x64'
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer/
+          sudo rm -rf /Library/Developer/CommandLineTools
+
+      - name: Install Linux build dependencies
+        if: matrix.target_platform == 'ubuntu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf \
+            automake \
+            build-essential \
+            ca-certificates \
+            curl \
+            gettext \
+            jq \
+            lsb-release \
+            pkg-config
+
+      - name: Install Linux x64 build dependencies
+        if: matrix.target_platform == 'ubuntu' && matrix.arch == 'x64'
+        run: |
+          sudo apt-get install -y \
+            libcurl4-gnutls-dev \
+            libexpat1-dev \
+            libssl-dev \
+            zlib1g-dev
+
+      - name: Install Linux arm64 build dependencies
+        if: matrix.target_platform == 'ubuntu' && matrix.arch == 'arm64'
+        run: |
+          sudo apt-get install -y \
+            binutils-aarch64-linux-gnu \
+            gcc-aarch64-linux-gnu \
+            libcurl4-gnutls-dev \
+            libexpat1-dev \
+            libssl-dev \
+            zlib1g-dev
+
+      # Dugite Native currently pins MinGit 2.53. Keep its build script and
+      # dependency schema, but match the runtime to the Git series we compile.
+      - name: Select the matching MinGit runtime
+        if: matrix.target_platform == 'win32'
+        shell: bash
+        working-directory: dugite-native
+        env:
+          MINGIT_ARCH: ${{ matrix.mingit_arch }}
+          MINGIT_FILENAME: ${{ matrix.mingit_filename }}
+          MINGIT_SHA256: ${{ matrix.mingit_sha256 }}
+          MINGIT_URL: ${{ matrix.mingit_url }}
+          MINGIT_VERSION: v2.56.1
+          SOURCE_UPSTREAM_TAG: ${{ needs.version.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          test "$SOURCE_UPSTREAM_TAG" = "$MINGIT_VERSION"
+          updated="$(mktemp)"
+          jq \
+            --arg arch "$MINGIT_ARCH" \
+            --arg checksum "$MINGIT_SHA256" \
+            --arg filename "$MINGIT_FILENAME" \
+            --arg url "$MINGIT_URL" \
+            --arg version "$MINGIT_VERSION" \
+            '.git.version = $version |
+             (.git.files[] |
+                select(.platform == "windows" and .arch == $arch)) |=
+               (.filename = $filename |
+                .url = $url |
+                .checksum = $checksum)' \
+            dependencies.json >"$updated"
+          mv "$updated" dependencies.json
+
+          # Dugite still installs Git LFS under mingw64 on x64. MinGit
+          # now looks for helpers under ucrt64.
+          if test "$MINGIT_ARCH" = amd64
+          then
+            grep -Fxq '    MINGW_DIR="mingw64"' script/build-win32.sh
+            sed -i 's/^    MINGW_DIR="mingw64"$/    MINGW_DIR="ucrt64"/' script/build-win32.sh
+          fi
+
+      # Codex does not configure or invoke GCM on macOS or Linux. The
+      # self-contained .NET payload accounts for most of those bundles, while
+      # Windows MinGit configures credential.helper=manager and must retain it.
+      - name: Omit unused GCM from POSIX bundles
+        if: matrix.target_platform != 'win32'
+        shell: bash
+        working-directory: dugite-native
+        run: |
+          set -euo pipefail
+          updated="$(mktemp)"
+          jq '."git-credential-manager".files = []' \
+            dependencies.json >"$updated"
+          mv "$updated" dependencies.json
+
       # Use the SDK matching each MinGit archive. Dugite also needs
       # the SDK's unzip when it unpacks MinGit and Git LFS.
       - name: Check out the pinned Windows SDK
@@ -131,23 +344,228 @@ jobs:
           done
           printf 'MSYSTEM=%s\nLC_CTYPE=C.UTF-8\n' "${MINGW_DIR^^}" >>"$GITHUB_ENV"
 
-      - name: Run the MinGit shell under the SDK shell
+      # Build an instrumented Git, run a representative local workload, then
+      # rebuild with its profile. Keep Git's optional Rust library disabled
+      # until its Makefile can direct Cargo at these targets.
+      - name: Build the Dugite Native distribution
         shell: bash
+        working-directory: dugite-native
+        env:
+          NO_RUST: 1
+          OPENAI_LLVM_PROFDATA: ${{ matrix.llvm_profdata }}
+          OPENAI_LTO: ${{ matrix.lto }}
+          OPENAI_PROFILE: BUILD
+          OPENAI_PROFILE_FORMAT: ${{ matrix.profile_format }}
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          script/build.sh
+
+      # Dugite Native compiles its Git submodule on macOS and Linux. On
+      # Windows it starts from MinGit, so replace MinGit's Git programs with
+      # the build from this repository while retaining the portable runtime.
+      # MinGit omits dashed builtin aliases; installing them as copies would
+      # add hundreds of redundant MiB to the archive.
+      - name: Install this Git build into the Windows distribution
+        if: matrix.target_platform == 'win32'
+        shell: bash
+        working-directory: dugite-native/git
+        env:
+          MINGW_DIR: ${{ matrix.mingw_dir }}
+          OPENAI_LLVM_PROFDATA: ${{ matrix.llvm_profdata }}
+          OPENAI_LTO: ${{ matrix.lto }}
+          OPENAI_PROFILE_FORMAT: ${{ matrix.profile_format }}
+        run: |
+          set -euo pipefail
+
+          make_args=(
+            "prefix=/$MINGW_DIR"
+            "MINGW_PREFIX=/$MINGW_DIR"
+            NO_PERL=YesPlease
+            NO_RUST=YesPlease
+            NO_TCLTK=YesPlease
+            NO_GETTEXT=YesPlease
+            NO_INSTALL_HARDLINKS=YesPlease
+            NO_CROSS_DIRECTORY_HARDLINKS=YesPlease
+            SKIP_DASHED_BUILT_INS=YesPlease
+          )
+          jobs="${NUMBER_OF_PROCESSORS:-2}"
+          make -j"$jobs" "${make_args[@]}" OPENAI_PROFILE=BUILD all
+          make "${make_args[@]}" OPENAI_PROFILE=USE DESTDIR=/tmp/build/git strip install
+
+          # MinGit ships Bash as sh.exe. Hooks using /usr/bin/env bash need both names.
+          cp /tmp/build/git/usr/bin/sh.exe /tmp/build/git/usr/bin/bash.exe
+
+      - name: Verify distribution layout and provenance
+        shell: bash
+        env:
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+          MINGW_DIR: ${{ matrix.mingw_dir }}
+          GIT_BINARY: ${{ matrix.binary }}
+          FILE_PATTERN: ${{ matrix.file_pattern }}
+          HAS_GCM: ${{ matrix.has_gcm }}
+          LTO: ${{ matrix.lto }}
+          PROFILE_FORMAT: ${{ matrix.profile_format }}
+        run: |
+          set -euo pipefail
+          if test "$TARGET_PLATFORM" = win32
+          then
+            test -f /tmp/build/git/cmd/git.exe
+            test -f "/tmp/build/git/$MINGW_DIR/libexec/git-core/git-lfs.exe"
+            test -d "/tmp/build/git/$MINGW_DIR/share/git-core/templates"
+            test ! -e "/tmp/build/git/$MINGW_DIR/libexec/git-core/git-add.exe"
+            if test "$HAS_GCM" = true
+            then
+              test -f "/tmp/build/git/$MINGW_DIR/bin/git-credential-manager.exe"
+            fi
+          else
+            test -x /tmp/build/git/libexec/git-core/git-lfs
+            test -d /tmp/build/git/share/git-core/templates
+            if test "$HAS_GCM" = true
+            then
+              test -x /tmp/build/git/libexec/git-core/git-credential-manager
+            else
+              test ! -e /tmp/build/git/libexec/git-core/git-credential-manager
+            fi
+          fi
+          test -f /tmp/build/git/etc/gitconfig
+
+          file "$GIT_BINARY" | tee /tmp/git-file-type
+          grep -E "$FILE_PATTERN" /tmp/git-file-type
+          strings "$GIT_BINARY" | grep -F "$SOURCE_SHA"
+          grep -F -- "-flto=$LTO" dugite-native/git/GIT-CFLAGS
+          if test "$PROFILE_FORMAT" = LLVM
+          then
+            grep -F -- "-fprofile-instr-use=" dugite-native/git/GIT-CFLAGS
+          else
+            grep -F -- "-fprofile-use=" dugite-native/git/GIT-CFLAGS
+          fi
+
+      # Launch the packaged Bash from a native process. Starting it from
+      # the SDK's Bash mixes two MSYS runtimes and can crash on Windows.
+      - name: Smoke-test the bundled Windows shell
+        if: matrix.target_platform == 'win32'
+        shell: pwsh
         env:
           MINGW_DIR: ${{ matrix.mingw_dir }}
         run: |
-          set -eu
-          root=$(cygpath -u "$TEST_ROOT")
-          printf 'Root %s, SDK tmp %s, Bash %s\n' "$root" "$(cygpath -w /tmp)" "$BASH_VERSION"
-          sha256sum "$root/usr/bin/"{bash.exe,msys-2.0.dll} /usr/bin/{bash.exe,msys-2.0.dll}
-          "$root/usr/bin/bash.exe" -c 'echo "SDK $BASH_VERSION"' || echo "SDK bash exit $?"
-          "$root/usr/bin/sh.exe" -c 'echo "SDK sh $BASH_VERSION"' || echo "SDK sh exit $?"
-          env PATH="$root/cmd:$root/$MINGW_DIR/bin:$root/usr/bin:$(cygpath -S):$(cygpath -W)" "$root/usr/bin/bash.exe" -c 'echo "SDK isolated $BASH_VERSION"' || echo "SDK isolated exit $?"
-          env -i PATH="$root/usr/bin:$(cygpath -S):$(cygpath -W)" SYSTEMROOT="$SYSTEMROOT" "$root/usr/bin/bash.exe" -c 'echo "SDK clean $BASH_VERSION"' || echo "SDK clean exit $?"
-          "$root/cmd/git.exe" --version --build-options
-          "$root/cmd/git.exe" -c 'alias.check=!bash -c "echo via-git"' check
-      - name: Restore host Git
-        if: always()
+          $root = & "$env:GITHUB_WORKSPACE/windows-sdk/usr/bin/cygpath.exe" -w /tmp/build/git
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$root/cmd;$root/$env:MINGW_DIR/bin;$root/usr/bin;$env:SystemRoot/System32;$env:SystemRoot"
+          & "$root/usr/bin/bash.exe" -c 'test -n "$BASH_VERSION"'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$root/cmd/git.exe" -c 'alias.check-bash=!bash --version' check-bash
+          exit $LASTEXITCODE
+
+      - name: Smoke-test the native distribution
+        shell: bash
+        env:
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+          MINGW_DIR: ${{ matrix.mingw_dir }}
+          HAS_GCM: ${{ matrix.has_gcm }}
+        run: |
+          set -euo pipefail
+          smoke=/tmp/codex-git-smoke
+          mkdir -p "$smoke/home"
+
+          if test "$TARGET_PLATFORM" = win32
+          then
+            git_binary=/tmp/build/git/cmd/git.exe
+            # The SDK on the runner's PATH can mask missing DLLs.
+            git_env=(
+              "PATH=/tmp/build/git/cmd:/tmp/build/git/$MINGW_DIR/bin:/tmp/build/git/usr/bin:$(cygpath -S):$(cygpath -W)"
+            )
+            # Check that imap-send can load OpenSSL, too.
+            env "${git_env[@]}" "$git_binary" imap-send -h 2>&1 | grep -F 'git imap-send'
+          else
+            git_binary=/tmp/build/git/bin/git
+            git_env=(
+              GIT_CONFIG_SYSTEM=/tmp/build/git/etc/gitconfig
+              GIT_EXEC_PATH=/tmp/build/git/libexec/git-core
+              GIT_TEMPLATE_DIR=/tmp/build/git/share/git-core/templates
+            )
+            if test "$TARGET_PLATFORM" = ubuntu
+            then
+              git_env+=(
+                GIT_SSL_CAINFO=/tmp/build/git/ssl/cacert.pem
+                PREFIX=/tmp/build/git
+              )
+            fi
+          fi
+          git_env+=("HOME=$smoke/home" GIT_TERMINAL_PROMPT=0)
+
+          build_options="$(env "${git_env[@]}" "$git_binary" --version --build-options)"
+          printf '%s\n' "$build_options"
+          grep -F "built from commit: $SOURCE_SHA" <<<"$build_options"
+          env "${git_env[@]}" "$git_binary" lfs version
+          if test "$HAS_GCM" = true
+          then
+            env "${git_env[@]}" "$git_binary" credential-manager --version
+          fi
+
+          grep -Fx 'SHA-1: SHA1_DC' <<<"$build_options"
+          case "$TARGET_PLATFORM" in
+          macOS) checksum=SHA1_APPLE_UNSAFE ;;
+          *) checksum=SHA1_BLK_UNSAFE ;;
+          esac
+          grep -Fx "non-collision-detecting-SHA-1: $checksum" <<<"$build_options"
+          (
+            cd dugite-native/git/t
+            ./unit-tests/bin/unit-tests -r hash
+            ./t0013-sha1dc.sh
+          )
+
+          env "${git_env[@]}" "$git_binary" init --quiet "$smoke/repo"
+          echo test >"$smoke/repo/file"
+          env "${git_env[@]}" "$git_binary" -C "$smoke/repo" add file
+          env "${git_env[@]}" "$git_binary" -C "$smoke/repo" \
+            -c user.name='Codex Git CI' \
+            -c user.email='codex-git-ci@openai.com' \
+            commit --quiet -m initial
+          test -z "$(env "${git_env[@]}" "$git_binary" -C "$smoke/repo" status --porcelain)"
+
+      - name: Package with Dugite Native
+        shell: bash
+        working-directory: dugite-native
+        env:
+          ASSET_PLATFORM: ${{ matrix.asset_platform }}
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          script/package.sh
+
+          for extension in tar.gz lzma
+          do
+            matches=(
+              output/dugite-native-"$VERSION"-*-"$ASSET_PLATFORM"-"$TARGET_ARCH.$extension"
+            )
+            test "${#matches[@]}" -eq 1
+            test -f "${matches[0]}"
+
+            destination="output/git-$VERSION-$ASSET_PLATFORM-$TARGET_ARCH.$extension"
+            mv "${matches[0]}" "$destination"
+            mv "${matches[0]}.sha256" "$destination.sha256"
+          done
+
+          bash ../release-tooling/.github/workflows/git-release-manifest.sh \
+            record output "$ASSET_PLATFORM-$TARGET_ARCH"
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: git-${{ needs.version.outputs.version }}-${{ matrix.asset_platform }}-${{ matrix.arch }}
+          path: dugite-native/output/git-*
+          if-no-files-found: error
+          retention-days: 7
+
+      # The arm64 SDK puts its target Git first on PATH, but action cleanup
+      # runs on the x64 host and therefore needs the runner's native Git.
+      - name: Restore native Git for action cleanup
+        if: always() && matrix.target_platform == 'win32'
         shell: pwsh
         run: |
-          "C:\Program Files\Git\cmd" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Program Files\Git\cmd" |
+            Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
