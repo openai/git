@@ -365,25 +365,8 @@ jobs:
             dependencies.json >"$updated"
           mv "$updated" dependencies.json
 
-      # Build an instrumented Git, run a representative local workload, then
-      # rebuild with its profile. Keep Git's optional Rust library disabled
-      # until its Makefile can direct Cargo at these targets.
-      - name: Build the Dugite Native distribution
-        shell: bash
-        working-directory: dugite-native
-        env:
-          NO_RUST: 1
-          OPENAI_LLVM_PROFDATA: ${{ matrix.llvm_profdata }}
-          OPENAI_LTO: ${{ matrix.lto }}
-          OPENAI_PROFILE: BUILD
-          OPENAI_PROFILE_FORMAT: ${{ matrix.profile_format }}
-          TARGET_PLATFORM: ${{ matrix.target_platform }}
-          TARGET_ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          script/build.sh
-
-      # Both SDKs must link against the DLLs shipped in their MinGit archive.
+      # Use the SDK matching each MinGit archive. Dugite also needs
+      # the SDK's unzip when it unpacks MinGit and Git LFS.
       - name: Check out the pinned Windows SDK
         if: matrix.target_platform == 'win32'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -405,6 +388,24 @@ jobs:
             cygpath -w "$GITHUB_WORKSPACE/windows-sdk/$directory" >>"$GITHUB_PATH"
           done
           printf 'MSYSTEM=%s\nLC_CTYPE=C.UTF-8\n' "${MINGW_DIR^^}" >>"$GITHUB_ENV"
+
+      # Build an instrumented Git, run a representative local workload, then
+      # rebuild with its profile. Keep Git's optional Rust library disabled
+      # until its Makefile can direct Cargo at these targets.
+      - name: Build the Dugite Native distribution
+        shell: bash
+        working-directory: dugite-native
+        env:
+          NO_RUST: 1
+          OPENAI_LLVM_PROFDATA: ${{ matrix.llvm_profdata }}
+          OPENAI_LTO: ${{ matrix.lto }}
+          OPENAI_PROFILE: BUILD
+          OPENAI_PROFILE_FORMAT: ${{ matrix.profile_format }}
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          script/build.sh
 
       # Dugite Native compiles its Git submodule on macOS and Linux. On
       # Windows it starts from MinGit, so replace MinGit's Git programs with
