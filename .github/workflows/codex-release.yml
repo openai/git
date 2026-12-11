@@ -487,6 +487,22 @@ jobs:
             grep -F -- "-fprofile-use=" dugite-native/git/GIT-CFLAGS
           fi
 
+      # Launch the packaged Bash from a native process. Starting it from
+      # the SDK's Bash mixes two MSYS runtimes and can crash on Windows.
+      - name: Smoke-test the bundled Windows shell
+        if: matrix.target_platform == 'win32'
+        shell: pwsh
+        env:
+          MINGW_DIR: ${{ matrix.mingw_dir }}
+        run: |
+          $root = & "$env:GITHUB_WORKSPACE/windows-sdk/usr/bin/cygpath.exe" -w /tmp/build/git
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$root/cmd;$root/$env:MINGW_DIR/bin;$root/usr/bin;$env:SystemRoot/System32;$env:SystemRoot"
+          & "$root/usr/bin/bash.exe" -c 'test -n "$BASH_VERSION"'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$root/cmd/git.exe" -c 'alias.check-bash=!bash --version' check-bash
+          exit $LASTEXITCODE
+
       - name: Smoke-test the native distribution
         shell: bash
         env:
@@ -501,7 +517,6 @@ jobs:
           if test "$TARGET_PLATFORM" = win32
           then
             git_binary=/tmp/build/git/cmd/git.exe
-            /tmp/build/git/usr/bin/bash.exe -c 'test -n "$BASH_VERSION"'
             # The SDK on the runner's PATH can mask missing DLLs.
             git_env=(
               "PATH=/tmp/build/git/cmd:/tmp/build/git/$MINGW_DIR/bin:/tmp/build/git/usr/bin:$(cygpath -S):$(cygpath -W)"
