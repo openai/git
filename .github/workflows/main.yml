@@ -10,7 +10,7 @@ on:
       recipe_sha:
         type: string
         required: true
-        default: f10842cb4149a5862b37ed0a25e054d81c279c78
+        default: 6f83b3cd6c80f11dedf827b50e6b0eb3547c08da
       version:
         type: string
         required: true
@@ -142,49 +142,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS arm64
-            os: macos-15
-            target_platform: macOS
-            asset_platform: macOS
-            arch: arm64
-            binary: /tmp/build/git/bin/git
-            file_pattern: Mach-O 64-bit executable arm64
-            has_gcm: false
-            lto: thin
-            profile_format: LLVM
-            llvm_profdata: xcrun llvm-profdata
-          - name: macOS x64
-            os: macos-15-intel
-            target_platform: macOS
-            asset_platform: macOS
-            arch: x64
-            binary: /tmp/build/git/bin/git
-            file_pattern: Mach-O 64-bit executable x86_64
-            has_gcm: false
-            lto: thin
-            profile_format: LLVM
-            llvm_profdata: xcrun llvm-profdata
-          # Keep arm64 builds native so release smoke tests can execute them.
-          - name: Linux arm64
-            os: ubuntu-22.04-arm
-            target_platform: ubuntu
-            asset_platform: ubuntu
-            arch: arm64
-            binary: /tmp/build/git/bin/git
-            file_pattern: ELF 64-bit.*ARM aarch64
-            has_gcm: false
-            lto: auto
-            profile_format: GCC
-          - name: Linux x64
-            os: ubuntu-22.04
-            target_platform: ubuntu
-            asset_platform: ubuntu
-            arch: x64
-            binary: /tmp/build/git/bin/git
-            file_pattern: ELF 64-bit.*x86-64
-            has_gcm: false
-            lto: auto
-            profile_format: GCC
           - name: Windows arm64
             os: windows-11-arm
             target_platform: win32
@@ -363,25 +320,8 @@ jobs:
             dependencies.json >"$updated"
           mv "$updated" dependencies.json
 
-      # Build an instrumented Git, run a representative local workload, then
-      # rebuild with its profile. Keep Git's optional Rust library disabled
-      # until its Makefile can direct Cargo at these targets.
-      - name: Build the Dugite Native distribution
-        shell: bash
-        working-directory: dugite-native
-        env:
-          NO_RUST: 1
-          OPENAI_LLVM_PROFDATA: ${{ matrix.llvm_profdata }}
-          OPENAI_LTO: ${{ matrix.lto }}
-          OPENAI_PROFILE: BUILD
-          OPENAI_PROFILE_FORMAT: ${{ matrix.profile_format }}
-          TARGET_PLATFORM: ${{ matrix.target_platform }}
-          TARGET_ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          script/build.sh
-
-      # Both SDKs must link against the DLLs shipped in their MinGit archive.
+      # Use the SDK matching each MinGit archive. Dugite also needs
+      # the SDK's unzip when it unpacks MinGit and Git LFS.
       - name: Check out the pinned Windows SDK
         if: matrix.target_platform == 'win32'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -403,6 +343,24 @@ jobs:
             cygpath -w "$GITHUB_WORKSPACE/windows-sdk/$directory" >>"$GITHUB_PATH"
           done
           printf 'MSYSTEM=%s\nLC_CTYPE=C.UTF-8\n' "${MINGW_DIR^^}" >>"$GITHUB_ENV"
+
+      # Build an instrumented Git, run a representative local workload, then
+      # rebuild with its profile. Keep Git's optional Rust library disabled
+      # until its Makefile can direct Cargo at these targets.
+      - name: Build the Dugite Native distribution
+        shell: bash
+        working-directory: dugite-native
+        env:
+          NO_RUST: 1
+          OPENAI_LLVM_PROFDATA: ${{ matrix.llvm_profdata }}
+          OPENAI_LTO: ${{ matrix.lto }}
+          OPENAI_PROFILE: BUILD
+          OPENAI_PROFILE_FORMAT: ${{ matrix.profile_format }}
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          script/build.sh
 
       # Dugite Native compiles its Git submodule on macOS and Linux. On
       # Windows it starts from MinGit, so replace MinGit's Git programs with
