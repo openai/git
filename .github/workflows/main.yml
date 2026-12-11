@@ -1,4 +1,4 @@
-name: Validate pinned Windows SDK release recipe
+name: Validate Codex Git 2.56.1 native builds
 
 on:
   workflow_dispatch:
@@ -6,19 +6,19 @@ on:
       source_sha:
         type: string
         required: true
-        default: af892c1d4f4c9c7678cd571414efd084cfc7bed1
+        default: 541817c29b3faef22542214e330454045e2e91df
       recipe_sha:
         type: string
         required: true
-        default: 2da26da00c327dc13178b8e1945809e2e0da1ea6
+        default: f10842cb4149a5862b37ed0a25e054d81c279c78
       version:
         type: string
         required: true
-        default: v2.55.0-openai.858.gaf892c1d4f4c
+        default: v2.56.1-openai.126.g541817c29b3f
       upstream_tag:
         type: string
         required: true
-        default: v2.55.0
+        default: v2.56.1
 
 permissions:
   contents: read
@@ -196,30 +196,30 @@ jobs:
             lto: thin
             profile_format: LLVM
             llvm_profdata: llvm-profdata
-            sdk_arch: aarch64
-            sdk_flavor: full
+            sdk_repository: git-for-windows/git-sdk-arm64
+            sdk_ref: 1df87f50bf4599028e97d8c18c77abfd2c92385a
             mingw_dir: clangarm64
             mingit_arch: arm64
-            mingit_filename: MinGit-2.55.0.2-arm64.zip
-            mingit_url: https://github.com/git-for-windows/git/releases/download/v2.55.0.windows.2/MinGit-2.55.0.2-arm64.zip
-            mingit_sha256: 0b2b81fdce284efd174cbb51b886ccea2fd271679c4b5c21f07d9e03bae51413
+            mingit_filename: MinGit-2.56.1.2-arm64.zip
+            mingit_url: https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-arm64.zip
+            mingit_sha256: 84ae1d8b39131a6ad363004a3681cc9fa7490ce8eb82bc4f956fa047a2701caf
           - name: Windows x64
             os: windows-2025
             target_platform: win32
             asset_platform: windows
             arch: x64
-            binary: /tmp/build/git/mingw64/bin/git.exe
+            binary: /tmp/build/git/ucrt64/bin/git.exe
             file_pattern: PE32\+.*x86-64
             has_gcm: true
             lto: auto
             profile_format: GCC
-            sdk_arch: x86_64
-            sdk_flavor: full
-            mingw_dir: mingw64
+            sdk_repository: git-for-windows/git-sdk-64
+            sdk_ref: f68b4e1609a0e7e6e3d086949870ee931ed53320
+            mingw_dir: ucrt64
             mingit_arch: amd64
-            mingit_filename: MinGit-2.55.0.2-64-bit.zip
-            mingit_url: https://github.com/git-for-windows/git/releases/download/v2.55.0.windows.2/MinGit-2.55.0.2-64-bit.zip
-            mingit_sha256: e3ea2944cea4b3fabcd69c7c1669ef69b1b66c05ac7806d81224d0abad2dec31
+            mingit_filename: MinGit-2.56.1.2-64-bit.zip
+            mingit_url: https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip
+            mingit_sha256: e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28
 
     steps:
       - name: Check out the manifest helper from the recipe
@@ -320,7 +320,7 @@ jobs:
           MINGIT_FILENAME: ${{ matrix.mingit_filename }}
           MINGIT_SHA256: ${{ matrix.mingit_sha256 }}
           MINGIT_URL: ${{ matrix.mingit_url }}
-          MINGIT_VERSION: v2.55.0
+          MINGIT_VERSION: v2.56.1
           SOURCE_UPSTREAM_TAG: ${{ needs.version.outputs.upstream_tag }}
         run: |
           set -euo pipefail
@@ -340,6 +340,14 @@ jobs:
                 .checksum = $checksum)' \
             dependencies.json >"$updated"
           mv "$updated" dependencies.json
+
+          # Dugite still installs Git LFS under mingw64 on x64. MinGit
+          # now looks for helpers under ucrt64.
+          if test "$MINGIT_ARCH" = amd64
+          then
+            grep -Fxq '    MINGW_DIR="mingw64"' script/build-win32.sh
+            sed -i 's/^    MINGW_DIR="mingw64"$/    MINGW_DIR="ucrt64"/' script/build-win32.sh
+          fi
 
       # Codex does not configure or invoke GCM on macOS or Linux. The
       # self-contained .NET payload accounts for most of those bundles, while
@@ -373,35 +381,28 @@ jobs:
           set -euo pipefail
           script/build.sh
 
-      - name: Set up Git for Windows SDK
-        if: matrix.target_platform == 'win32' && matrix.arch != 'x64'
-        uses: git-for-windows/setup-git-for-windows-sdk@335917db02da4280d3d5e87915d7b86196677f9f # v2
-        with:
-          architecture: ${{ matrix.sdk_arch }}
-          flavor: ${{ matrix.sdk_flavor }}
-          cache: false
-
-      # Keep the MINGW64 toolchain paired with our pinned MinGit runtime.
-      # The SDK's main branch has moved to UCRT64.
-      - name: Check out the pinned Windows x64 SDK
-        if: matrix.target_platform == 'win32' && matrix.arch == 'x64'
+      # Both SDKs must link against the DLLs shipped in their MinGit archive.
+      - name: Check out the pinned Windows SDK
+        if: matrix.target_platform == 'win32'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          repository: git-for-windows/git-sdk-64
-          ref: 7ca76c34e6aa2edcba062582a5338be2b50fe769
+          repository: ${{ matrix.sdk_repository }}
+          ref: ${{ matrix.sdk_ref }}
           path: windows-sdk
           persist-credentials: false
 
-      - name: Select the pinned Windows x64 SDK
-        if: matrix.target_platform == 'win32' && matrix.arch == 'x64'
+      - name: Select the pinned Windows SDK
+        if: matrix.target_platform == 'win32'
         shell: bash
+        env:
+          MINGW_DIR: ${{ matrix.mingw_dir }}
         run: |
           set -euo pipefail
-          for directory in usr/bin/core_perl usr/bin mingw64/bin
+          for directory in usr/bin/core_perl usr/bin "$MINGW_DIR/bin"
           do
             cygpath -w "$GITHUB_WORKSPACE/windows-sdk/$directory" >>"$GITHUB_PATH"
           done
-          printf 'MSYSTEM=MINGW64\nLC_CTYPE=C.UTF-8\n' >>"$GITHUB_ENV"
+          printf 'MSYSTEM=%s\nLC_CTYPE=C.UTF-8\n' "${MINGW_DIR^^}" >>"$GITHUB_ENV"
 
       # Dugite Native compiles its Git submodule on macOS and Linux. On
       # Windows it starts from MinGit, so replace MinGit's Git programs with
@@ -422,6 +423,7 @@ jobs:
 
           make_args=(
             "prefix=/$MINGW_DIR"
+            "MINGW_PREFIX=/$MINGW_DIR"
             NO_PERL=YesPlease
             NO_RUST=YesPlease
             NO_TCLTK=YesPlease
@@ -433,6 +435,9 @@ jobs:
           jobs="${NUMBER_OF_PROCESSORS:-2}"
           make -j"$jobs" "${make_args[@]}" OPENAI_PROFILE=BUILD all
           make "${make_args[@]}" OPENAI_PROFILE=USE DESTDIR=/tmp/build/git strip install
+
+          # MinGit ships Bash as sh.exe. Hooks using /usr/bin/env bash need both names.
+          cp /tmp/build/git/usr/bin/sh.exe /tmp/build/git/usr/bin/bash.exe
 
       - name: Verify distribution layout and provenance
         shell: bash
@@ -493,9 +498,13 @@ jobs:
           if test "$TARGET_PLATFORM" = win32
           then
             git_binary=/tmp/build/git/cmd/git.exe
+            /tmp/build/git/usr/bin/bash.exe -c 'test -n "$BASH_VERSION"'
+            # The SDK on the runner's PATH can mask missing DLLs.
             git_env=(
-              "PATH=/tmp/build/git/cmd:/tmp/build/git/$MINGW_DIR/bin:/tmp/build/git/usr/bin:$PATH"
+              "PATH=/tmp/build/git/cmd:/tmp/build/git/$MINGW_DIR/bin:/tmp/build/git/usr/bin:$(cygpath -S):$(cygpath -W)"
             )
+            # Check that imap-send can load OpenSSL, too.
+            env "${git_env[@]}" "$git_binary" imap-send -h 2>&1 | grep -F 'git imap-send'
           else
             git_binary=/tmp/build/git/bin/git
             git_env=(
@@ -521,6 +530,18 @@ jobs:
           then
             env "${git_env[@]}" "$git_binary" credential-manager --version
           fi
+
+          grep -Fx 'SHA-1: SHA1_DC' <<<"$build_options"
+          case "$TARGET_PLATFORM" in
+          macOS) checksum=SHA1_APPLE_UNSAFE ;;
+          *) checksum=SHA1_BLK_UNSAFE ;;
+          esac
+          grep -Fx "non-collision-detecting-SHA-1: $checksum" <<<"$build_options"
+          (
+            cd dugite-native/git/t
+            ./unit-tests/bin/unit-tests -r hash
+            ./t0013-sha1dc.sh
+          )
 
           env "${git_env[@]}" "$git_binary" init --quiet "$smoke/repo"
           echo test >"$smoke/repo/file"
