@@ -19,6 +19,14 @@ OPENAI_PROFILE_DATA := $(OPENAI_PROFILE_DIR)/default.profdata
 OPENAI_PROFILE_TRAINING ?= .github/workflows/codex-pgo-training.sh
 OPENAI_LLVM_PROFDATA ?= llvm-profdata
 
+# The release builds a static native zlib-ng. ZLIB_NG_PATH would also
+# add the temporary build directory to the installed binaries' rpath.
+ifdef OPENAI_ZLIB_NG
+ZLIB_NG = YesPlease
+CFLAGS_APPEND += -I$(OPENAI_ZLIB_NG)/include
+LDFLAGS_APPEND += -L$(OPENAI_ZLIB_NG)/lib
+endif
+
 ifdef OPENAI_LTO
 CFLAGS_APPEND += -flto=$(OPENAI_LTO)
 LDFLAGS_APPEND += -flto=$(OPENAI_LTO)
