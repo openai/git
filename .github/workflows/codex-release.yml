@@ -224,13 +224,16 @@ jobs:
             mingit_sha256: e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28
 
     steps:
-      - name: Check out the manifest helper from the recipe
+      - name: Check out the release helpers from the recipe
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: openai/git
           ref: ${{ inputs.recipe_sha || github.sha }}
           path: release-tooling
-          sparse-checkout: .github/workflows/git-release-manifest.sh
+          sparse-checkout: |
+            .github/workflows/git-release-manifest.sh
+            .github/workflows/codex-build-zlib-ng.sh
+            .github/workflows/zlib-ng-init.patch
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -285,6 +288,7 @@ jobs:
             automake \
             build-essential \
             ca-certificates \
+            cmake \
             curl \
             gettext \
             jq \
@@ -388,6 +392,10 @@ jobs:
             cygpath -w "$GITHUB_WORKSPACE/windows-sdk/$directory" >>"$GITHUB_PATH"
           done
           printf 'MSYSTEM=%s\nLC_CTYPE=C.UTF-8\n' "${MINGW_DIR^^}" >>"$GITHUB_ENV"
+
+      - name: Build zlib-ng
+        shell: bash
+        run: bash release-tooling/.github/workflows/codex-build-zlib-ng.sh
 
       # Build an instrumented Git, run a representative local workload, then
       # rebuild with its profile. Keep Git's optional Rust library disabled
@@ -543,6 +551,7 @@ jobs:
           build_options="$(env "${git_env[@]}" "$git_binary" --version --build-options)"
           printf '%s\n' "$build_options"
           grep -F "built from commit: $SOURCE_SHA" <<<"$build_options"
+          grep -F 'zlib-ng: ' <<<"$build_options"
           env "${git_env[@]}" "$git_binary" lfs version
           if test "$HAS_GCM" = true
           then
@@ -570,6 +579,10 @@ jobs:
             commit --quiet -m initial
           test -z "$(env "${git_env[@]}" "$git_binary" -C "$smoke/repo" status --porcelain)"
 
+          # Check that the runner's stock Git can read a pack we write.
+          env "${git_env[@]}" "$git_binary" -C "$smoke/repo" repack -ad
+          git -C "$smoke/repo" fsck --strict
+
       - name: Package with Dugite Native
         shell: bash
         working-directory: dugite-native
@@ -580,6 +593,9 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
+          # Ship the exact sources and license of the statically linked library.
+          mkdir -p /tmp/build/git/share/doc/zlib-ng
+          cp "$OPENAI_ZLIB_NG"/doc/* /tmp/build/git/share/doc/zlib-ng/
           script/package.sh
 
           for extension in tar.gz lzma

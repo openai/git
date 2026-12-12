@@ -1,0 +1,22 @@
+Initialize CPU dispatch before Git's pack workers can race on first use.
+
+Adapted from Vladislav Shchapov's zlib-ng commit
+80eac58d477f66132c0966938ef69520c0e7b547. Also enable the constructor
+in our static MinGW builds, where both SDKs run it before main.
+
+--- a/functable.c
++++ b/functable.c
+@@ -373,6 +373,12 @@
+     return Z_OK;
+ }
+-
++
++#if (!defined(_WIN32) || defined(__MINGW32__)) && (defined(__GNUC__) || defined(__clang__))
++static void __attribute__((constructor)) functable_constructor(void) {
++    FUNCTABLE_INIT_ABORT;
++}
++#endif
++
+ /* stub functions */
+ static int force_init_stub(void) {
+     return init_functable();
