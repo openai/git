@@ -17,11 +17,9 @@ struct odb_source_loose {
 	/*
 	 * Used to store the results of readdir(3) calls when we are OK
 	 * sacrificing accuracy due to races for speed. That includes
-	 * object existence with OBJECT_INFO_QUICK, as well as
-	 * our search for unique abbreviated hashes. Don't use it for tasks
-	 * requiring greater accuracy!
-	 *
-	 * Be sure to call odb_load_loose_cache() before using.
+	 * existence checks with OBJECT_INFO_QUICK, reads with
+	 * OBJECT_INFO_QUICK_ALTERNATES and abbreviation searches.
+	 * Populate it with odb_source_loose_cache() before use.
 	 */
 	uint32_t subdir_seen[8]; /* 256 bits */
 	struct oidtree *cache;
@@ -33,6 +31,10 @@ struct odb_source_loose {
 struct odb_source_loose *odb_source_loose_new(struct object_database *odb,
 					      const char *path,
 					      bool local);
+
+/* A directory listing may miss objects created after it was cached. */
+int odb_source_loose_cached(struct odb_source_loose *loose,
+			    const struct object_id *oid);
 
 /*
  * Cast the given object database source to the loose backend. This will cause

@@ -419,7 +419,8 @@ static int read_proof_blob(struct repository *r, const struct object_id *oid,
 	};
 
 	if (odb_read_object_info_extended(r->objects, oid, &info,
-					  OBJECT_INFO_FOR_PREFETCH))
+					  OBJECT_INFO_FOR_PREFETCH |
+					  OBJECT_INFO_QUICK_ALTERNATES))
 		return -1;
 	if (content && type != OBJ_BLOB) {
 		FREE_AND_NULL(*content);

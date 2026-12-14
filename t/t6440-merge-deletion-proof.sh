@@ -94,7 +94,7 @@ check_merge () {
 	for workers in 0 3
 	do
 		test_expect_code "$1" env GIT_TRACE2_EVENT_NESTING=10 \
-			GIT_TRACE2_EVENT="$PWD/trace" git -C packed.git \
+			GIT_TRACE2_EVENT="$PWD/trace" git -C "${merge_repo:-packed.git}" \
 			-c merge.deletionScanWorkers="$workers" \
 			-c merge.renameLimit="${5:-7000}" merge-tree --write-tree \
 			--messages "$3" "$4" >out.$workers 2>err.$workers || return 1
@@ -107,6 +107,37 @@ check_merge () {
 
 test_expect_success 'unrelated exact rename does not prevent proving the deletion' '
 	check_merge 1 proved deletion topic
+'
+
+test_expect_success 'prove a deletion using a packed alternate' '
+	git clone --bare --shared packed.git shared.git &&
+	merge_repo=shared.git check_merge 1 proved deletion topic
+'
+
+test_expect_success 'a loose destination in front of a packed alternate still gets the edit' '
+	test_seq 800 801 >dst &&
+	test_seq 102 109 >>dst &&
+	oid=$(git -C shared.git hash-object -w --stdin <dst) &&
+	git ls-tree deletion:bulk >entries &&
+	printf "100644 blob %s\tdst\n" "$oid" >>entries &&
+	bulk=$(git -C shared.git mktree <entries) &&
+	printf "040000 tree %s\tbulk\n" "$bulk" >entries &&
+	root=$(git -C shared.git mktree <entries) &&
+	target=$(git -C shared.git commit-tree -m move -p base "$root") &&
+	merge_repo=shared.git check_merge 0 "possible match" "$target" topic &&
+	git -C shared.git show "$tree:bulk/dst" >actual &&
+	echo 110 >>dst &&
+	test_cmp dst actual
+'
+
+test_expect_success 'do not bypass a corrupt loose copy in front of a packed alternate' '
+	git clone --bare --shared packed.git corrupt.git &&
+	oid=$(git rev-parse deletion:bulk/file-1) &&
+	path=corrupt.git/objects/$(test_oid_to_path "$oid") &&
+	mkdir -p "$(dirname "$path")" &&
+	>"$path" &&
+	merge_repo=corrupt.git check_merge 1 worker deletion topic &&
+	test_grep "is empty" err.3
 '
 
 test_expect_success 'local configuration cannot opt into worker processes' '
