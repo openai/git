@@ -89,12 +89,14 @@ test_expect_success 'set up a packed bare repository with one-sided changes' '
 '
 
 # Compare the result tree, conflict stages, messages, stderr and exit status.
-check_merge () {
+check_merge_in () {
+	local repo="$1" &&
+	shift &&
 	rm -f trace &&
 	for workers in 0 3
 	do
 		test_expect_code "$1" env GIT_TRACE2_EVENT_NESTING=10 \
-			GIT_TRACE2_EVENT="$PWD/trace" git -C "${merge_repo:-packed.git}" \
+			GIT_TRACE2_EVENT="$PWD/trace" git -C "$repo" \
 			-c merge.deletionScanWorkers="$workers" \
 			-c merge.renameLimit="${5:-7000}" merge-tree --write-tree \
 			--messages "$3" "$4" >out.$workers 2>err.$workers || return 1
@@ -105,13 +107,17 @@ check_merge () {
 	tree=$(sed -n 1p out.3)
 }
 
+check_merge () {
+	check_merge_in packed.git "$@"
+}
+
 test_expect_success 'unrelated exact rename does not prevent proving the deletion' '
 	check_merge 1 proved deletion topic
 '
 
 test_expect_success 'prove a deletion using a packed alternate' '
 	git clone --bare --shared packed.git shared.git &&
-	merge_repo=shared.git check_merge 1 proved deletion topic
+	check_merge_in shared.git 1 proved deletion topic
 '
 
 test_expect_success 'a loose destination in front of a packed alternate still gets the edit' '
@@ -124,7 +130,7 @@ test_expect_success 'a loose destination in front of a packed alternate still ge
 	printf "040000 tree %s\tbulk\n" "$bulk" >entries &&
 	root=$(git -C shared.git mktree <entries) &&
 	target=$(git -C shared.git commit-tree -m move -p base "$root") &&
-	merge_repo=shared.git check_merge 0 "possible match" "$target" topic &&
+	check_merge_in shared.git 0 "possible match" "$target" topic &&
 	git -C shared.git show "$tree:bulk/dst" >actual &&
 	echo 110 >>dst &&
 	test_cmp dst actual
@@ -136,7 +142,7 @@ test_expect_success 'do not bypass a corrupt loose copy in front of a packed alt
 	path=corrupt.git/objects/$(test_oid_to_path "$oid") &&
 	mkdir -p "$(dirname "$path")" &&
 	>"$path" &&
-	merge_repo=corrupt.git check_merge 1 worker deletion topic &&
+	check_merge_in corrupt.git 1 worker deletion topic &&
 	test_grep "is empty" err.3
 '
 
