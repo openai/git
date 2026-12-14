@@ -839,6 +839,7 @@ integration_tests = [
   't6417-merge-ours-theirs.sh',
   't6418-merge-text-auto.sh',
   't6419-merge-ignorecase.sh',
+  't6420-merge-ordered-renames.sh',
   't6421-merge-partial-clone.sh',
   't6422-merge-rename-corner-cases.sh',
   't6423-merge-rename-directories.sh',
