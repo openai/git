@@ -427,6 +427,9 @@ struct merge_options_internal {
 	const char *current_dir_name;
 	const char *toplevel_dir;
 
+	/* Active only during a forced walk of one side's deferred roots. */
+	struct tree_batch *tree_batch;
+
 	/* call_depth: recursion level counter for merging merge bases */
 	int call_depth;
 
@@ -1294,6 +1297,365 @@ static void collect_rename_info(struct merge_options *opt,
 	}
 }
 
+/*
+ * Read ahead only for a forced, one-sided walk. The foreground still
+ * visits every path in order, decides relevance and queues all pairs.
+ * Workers share immutable tree bytes by object ID for this one walk.
+ */
+#ifdef HAVE_MERGE_RENAME_WORKERS
+/* Leave the foreground traversal running alongside a small read-ahead pool. */
+#define TREE_READERS 3
+#define TREE_MAX_JOBS (1U << 19)
+#define TREE_SLOTS (1U << 20)
+#define TREE_CACHE_BYTES (256U << 20)
+
+/* A null ID means the directory is missing on that side. */
+struct tree_job {
+	struct object_id base, side;
+	unsigned ready;
+};
+
+/* A published slot and its bytes remain valid until the walk ends. */
+struct raw_tree_slot {
+	struct object_id oid;
+	unsigned offset, size;
+	enum { TREE_EMPTY, TREE_WRITING, TREE_READY } state;
+};
+
+/*
+ * The queue and cache are append-only. Workers claim jobs in order but
+ * never wait for the foreground. Saturation only costs speculative reads.
+ * A single anonymous mapping reserves the bounds without touching every
+ * page at startup.
+ */
+struct tree_batch {
+	unsigned stop, queued, claimed, finished;
+	/* Next free byte in the tree arena. */
+	unsigned reserved;
+	/* Only the foreground process manages children and counts hits. */
+	unsigned nr_workers;
+	pid_t pids[TREE_READERS];
+	uint64_t hits, misses;
+	struct tree_job jobs[TREE_MAX_JOBS];
+	struct raw_tree_slot slots[TREE_SLOTS];
+	unsigned char arena[TREE_CACHE_BYTES];
+};
+
+/*
+ * Readers never wait for a writer, even if it dies halfway through
+ * publication. Full object IDs disambiguate hash collisions. Bound the
+ * search to avoid long probe chains as the table fills.
+ */
+static struct raw_tree_slot *tree_cache_slot(struct tree_batch *batch,
+					     const struct object_id *oid,
+					     int insert)
+{
+	unsigned h = oidhash(oid);
+
+	for (int i = 0; i < 16; i++) {
+		struct raw_tree_slot *slot = &batch->slots[(h + i) & (TREE_SLOTS - 1)];
+		int state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+
+		if (state == TREE_EMPTY) {
+			if (!insert)
+				return NULL;
+			if (__sync_bool_compare_and_swap(&slot->state,
+							 TREE_EMPTY, TREE_WRITING))
+				return slot;
+		} else if (state == TREE_READY && oideq(oid, &slot->oid)) {
+			return insert ? NULL : slot;
+		}
+	}
+	return NULL;
+}
+
+static void publish_tree_bytes(struct tree_batch *batch,
+			       const struct object_id *oid, const void *buf,
+			       size_t size)
+{
+	struct raw_tree_slot *slot;
+	unsigned pos = __atomic_load_n(&batch->reserved, __ATOMIC_RELAXED);
+
+	if (size >= TREE_CACHE_BYTES - pos)
+		return;
+	slot = tree_cache_slot(batch, oid, 1);
+	if (!slot)
+		return;
+
+	/* Keep Git's trailing NUL byte even for an empty tree. */
+	do {
+		if (size >= TREE_CACHE_BYTES - pos)
+			return;
+	} while (!__atomic_compare_exchange_n(&batch->reserved, &pos,
+					      pos + size + 1, 0,
+					      __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+	memcpy(batch->arena + pos, buf, size);
+	batch->arena[pos + size] = '\0';
+	oidcpy(&slot->oid, oid);
+	slot->size = size;
+	slot->offset = pos;
+	__atomic_store_n(&slot->state, TREE_READY, __ATOMIC_RELEASE);
+}
+
+/*
+ * The caller frees the return value after consuming the descriptor.
+ * On a hit the shared bytes outlive the descriptor, so there is no
+ * separate buffer to release.
+ */
+static void *fill_deferred_tree(struct merge_options *opt, struct tree_desc *t,
+				const struct object_id *oid)
+{
+	struct tree_batch *batch = opt->priv->tree_batch;
+	struct raw_tree_slot *slot;
+	void *buf;
+
+	if (!batch || !oid)
+		return fill_tree_descriptor(opt->repo, t, oid);
+
+	slot = tree_cache_slot(batch, oid, 0);
+	if (slot) {
+		batch->hits++;
+		init_tree_desc(t, oid, batch->arena + slot->offset, slot->size);
+		return NULL;
+	}
+
+	/* The foreground can get here before a worker. Share its read too. */
+	batch->misses++;
+	buf = fill_tree_descriptor(opt->repo, t, oid);
+	publish_tree_bytes(batch, oid, buf, t->size);
+	return buf;
+}
+
+static void queue_tree_pair(struct tree_batch *batch,
+			    const struct object_id *base,
+			    const struct object_id *side)
+{
+	unsigned pos = __atomic_load_n(&batch->queued, __ATOMIC_RELAXED);
+	struct tree_job *job;
+
+	do {
+		if (pos >= TREE_MAX_JOBS)
+			return;
+	} while (!__atomic_compare_exchange_n(&batch->queued, &pos, pos + 1, 0,
+					      __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+	job = &batch->jobs[pos];
+	if (base)
+		oidcpy(&job->base, base);
+	if (side)
+		oidcpy(&job->side, side);
+	__atomic_store_n(&job->ready, 1, __ATOMIC_RELEASE);
+}
+
+/* Leave missing objects, peeling and any recovery to the normal walk. */
+static int read_ahead_tree(struct repository *repo, struct tree_batch *batch,
+			   const struct object_id *oid, struct tree_desc *t,
+			   void **owned)
+{
+	struct raw_tree_slot *slot;
+	struct object_info oi = OBJECT_INFO_INIT;
+	enum object_type type;
+	size_t size;
+
+	if (is_null_oid(oid)) {
+		t->size = 0;
+		return 0;
+	}
+	slot = tree_cache_slot(batch, oid, 0);
+	if (slot) {
+		init_tree_desc(t, oid, batch->arena + slot->offset, slot->size);
+		return 0;
+	}
+
+	oi.typep = &type;
+	oi.sizep = &size;
+	oi.contentp = owned;
+	if (odb_read_object_info_extended(repo->objects, oid, &oi,
+					  OBJECT_INFO_FOR_PREFETCH) ||
+	    type != OBJ_TREE)
+		return -1;
+	init_tree_desc(t, oid, *owned, size);
+	publish_tree_bytes(batch, oid, *owned, size);
+	return 0;
+}
+
+/* Compare directory names only. File entries cannot lead to more reads. */
+static void scan_tree_pair(struct repository *repo, struct tree_batch *batch,
+			   const struct tree_job *job)
+{
+	struct tree_desc a, b;
+	void *buf[2] = { NULL, NULL };
+
+	if (read_ahead_tree(repo, batch, &job->base, &a, &buf[0]) ||
+	    read_ahead_tree(repo, batch, &job->side, &b, &buf[1]))
+		goto done;
+
+	while ((a.size || b.size) &&
+	       !__atomic_load_n(&batch->stop, __ATOMIC_RELAXED)) {
+		int cmp;
+
+		if (a.size && !S_ISDIR(a.entry.mode)) {
+			update_tree_entry(&a);
+			continue;
+		}
+		if (b.size && !S_ISDIR(b.entry.mode)) {
+			update_tree_entry(&b);
+			continue;
+		}
+		cmp = !a.size ? 1 : !b.size ? -1 :
+			base_name_compare(a.entry.path, a.entry.pathlen, a.entry.mode,
+					  b.entry.path, b.entry.pathlen, b.entry.mode);
+		if (cmp || !oideq(&a.entry.oid, &b.entry.oid))
+			queue_tree_pair(batch,
+					cmp <= 0 ? &a.entry.oid : NULL,
+					cmp >= 0 ? &b.entry.oid : NULL);
+		if (cmp <= 0)
+			update_tree_entry(&a);
+		if (cmp >= 0)
+			update_tree_entry(&b);
+	}
+done:
+	free(buf[0]);
+	free(buf[1]);
+}
+
+/*
+ * Do not run the parent's exit handlers, flush inherited output, or
+ * publish recovered bytes after a diagnostic. The foreground remains
+ * responsible for reporting errors.
+ */
+static NORETURN void die_in_tree_worker(const char *msg UNUSED, va_list ap UNUSED)
+{
+	_exit(128);
+}
+
+static NORETURN void read_tree_jobs(struct repository *repo, struct tree_batch *batch,
+				    pid_t parent)
+{
+	int fd;
+
+	set_die_routine(die_in_tree_worker);
+	set_error_routine(die_in_tree_worker);
+	set_warn_routine(die_in_tree_worker);
+	fd = open("/dev/null", O_RDWR);
+	if (fd < 0 || dup2(fd, STDIN_FILENO) < 0 ||
+	    dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0)
+		_exit(1);
+	if (fd > STDERR_FILENO)
+		close(fd);
+
+	while (!__atomic_load_n(&batch->stop, __ATOMIC_RELAXED)) {
+		unsigned pos = __atomic_fetch_add(&batch->claimed, 1, __ATOMIC_RELAXED);
+		struct tree_job *job;
+
+		if (pos >= TREE_MAX_JOBS || (!(pos & 255) && getppid() != parent))
+			break;
+		job = &batch->jobs[pos];
+		while (!__atomic_load_n(&job->ready, __ATOMIC_ACQUIRE)) {
+			/*
+			 * A producer can reserve a position before publishing
+			 * its job. If it dies here, the foreground sets stop
+			 * before waiting, so no worker can hold up the merge.
+			 */
+			if (__atomic_load_n(&batch->stop, __ATOMIC_RELAXED) ||
+			    __atomic_load_n(&batch->finished, __ATOMIC_ACQUIRE) >=
+			    __atomic_load_n(&batch->queued, __ATOMIC_RELAXED) ||
+			    getppid() != parent)
+				_exit(0);
+			usleep(100);
+		}
+		scan_tree_pair(repo, batch, job);
+		__atomic_fetch_add(&batch->finished, 1, __ATOMIC_RELEASE);
+	}
+	_exit(0);
+}
+
+static void start_tree_jobs(struct merge_options *opt, int side)
+{
+	struct strintmap *dirs =
+		&opt->priv->renames.deferred[side].possible_trivial_merges;
+	struct hashmap_iter iter;
+	struct strmap_entry *entry;
+	struct tree_batch *batch;
+	int n = opt->rename_search_workers;
+	pid_t parent;
+
+	if (n <= 0 || n > MERGE_MAX_RENAME_WORKERS || strintmap_empty(dirs) ||
+	    !opt->detect_renames || opt->priv->call_depth ||
+	    !__atomic_always_lock_free(sizeof(unsigned), NULL))
+		return;
+	if (n > TREE_READERS)
+		n = TREE_READERS;
+	parent = getpid();
+	batch = mmap(NULL, sizeof(*batch), PROT_READ | PROT_WRITE,
+		     MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+	if (batch == MAP_FAILED)
+		return;
+
+	strintmap_for_each_entry(dirs, &iter, entry) {
+		struct conflict_info *ci = strmap_get(&opt->priv->paths,
+						      entry->key);
+
+		queue_tree_pair(batch, ci->dirmask & 1 ? &ci->stages[0].oid : NULL,
+				ci->dirmask & (1 << side) ? &ci->stages[side].oid : NULL);
+	}
+	for (int i = 0; i < n; i++) {
+		pid_t pid = fork();
+
+		if (pid < 0)
+			break;
+		if (!pid)
+			read_tree_jobs(opt->repo, batch, parent);
+		batch->pids[batch->nr_workers++] = pid;
+	}
+	if (batch->nr_workers)
+		opt->priv->tree_batch = batch;
+	else
+		munmap(batch, sizeof(*batch));
+}
+
+static void finish_tree_jobs(struct merge_options *opt)
+{
+	struct tree_batch *batch = opt->priv->tree_batch;
+	unsigned failed = 0;
+
+	if (!batch)
+		return;
+	__atomic_store_n(&batch->stop, 1, __ATOMIC_RELEASE);
+	for (unsigned i = 0; i < batch->nr_workers; i++) {
+		pid_t ret;
+		int status;
+
+		do {
+			ret = waitpid(batch->pids[i], &status, 0);
+		} while (ret < 0 && errno == EINTR);
+		if (ret < 0 || !WIFEXITED(status) || WEXITSTATUS(status))
+			failed++;
+	}
+
+	trace2_data_intmax("merge", opt->repo, "lookahead/workers", batch->nr_workers);
+	trace2_data_intmax("merge", opt->repo, "lookahead/failed", failed);
+	trace2_data_intmax("merge", opt->repo, "lookahead/hits", batch->hits);
+	trace2_data_intmax("merge", opt->repo, "lookahead/misses", batch->misses);
+	trace2_data_intmax("merge", opt->repo, "lookahead/cache_bytes", batch->reserved);
+	munmap(batch, sizeof(*batch));
+	opt->priv->tree_batch = NULL;
+}
+#else
+static void *fill_deferred_tree(struct merge_options *opt, struct tree_desc *t,
+				const struct object_id *oid)
+{
+	return fill_tree_descriptor(opt->repo, t, oid);
+}
+
+static void start_tree_jobs(struct merge_options *opt UNUSED, int side UNUSED)
+{
+}
+
+static void finish_tree_jobs(struct merge_options *opt UNUSED)
+{
+}
+#endif
+
 static int collect_merge_info_callback(int n,
 				       unsigned long mask,
 				       unsigned long dirmask,
@@ -1568,8 +1930,7 @@ static int collect_merge_info_callback(int n,
 				const struct object_id *oid = NULL;
 				if (dirmask & 1)
 					oid = &names[i].oid;
-				buf[i] = fill_tree_descriptor(opt->repo,
-							      t + i, oid);
+				buf[i] = fill_deferred_tree(opt, t + i, oid);
 			}
 			dirmask >>= 1;
 		}
@@ -1719,6 +2080,8 @@ static int handle_deferred_entries(struct merge_options *opt,
 		 * and then we'll also iterate anything added into
 		 * possible_trivial_merges[side] once this loop is done.
 		 */
+		if (!optimization_okay)
+			start_tree_jobs(opt, side);
 		copy = renames->deferred[side].possible_trivial_merges;
 		strintmap_init_with_options(&renames->deferred[side].possible_trivial_merges,
 					    0,
@@ -1759,8 +2122,7 @@ static int handle_deferred_entries(struct merge_options *opt,
 					const struct object_id *oid = NULL;
 					if (dirmask & 1)
 						oid = &ci->stages[i].oid;
-					buf[i] = fill_tree_descriptor(opt->repo,
-								      t+i, oid);
+					buf[i] = fill_deferred_tree(opt, t + i, oid);
 				}
 			}
 
@@ -1775,6 +2137,7 @@ static int handle_deferred_entries(struct merge_options *opt,
 			if (ret < 0)
 				break;
 		}
+		finish_tree_jobs(opt);
 		renames->compact_after = 0;
 		strintmap_clear(&copy);
 		if (ret < 0)
