@@ -33,6 +33,7 @@
 #include "environment.h"
 #include "gettext.h"
 #include "hex.h"
+#include "khash.h"
 #include "entry.h"
 #include "merge-ll.h"
 #include "match-trees.h"
@@ -79,6 +80,9 @@ enum merge_side {
 };
 
 static unsigned RESULT_INITIALIZED = 0x1abe11ed; /* unlikely accidental value */
+
+/* Siblings share a prefix, so checking their names suffices during discovery. */
+KHASH_INIT(ort_names, const char *, int, 0, kh_str_hash_func, kh_str_hash_equal)
 
 struct traversal_callback_data {
 	unsigned long mask;
@@ -304,6 +308,16 @@ struct rename_info {
 	 *   2 = we already did it (don't restart merge yet again)
 	 */
 	unsigned redo_after_renames;
+
+	/*
+	 * A forced walk can stop recording paths once the ordinary
+	 * restart threshold is reached. Zero keeps the full map.
+	 */
+	size_t compact_after;
+	/* Entries omitted from the path map for the current discovery pass. */
+	size_t compact_omitted;
+	/* Tree buffers keep these sibling names alive during traversal. */
+	kh_ort_names_t *compact_names;
 
 	/*
 	 * needed_limit: value needed for inexact rename detection to run
@@ -1026,6 +1040,30 @@ static int traverse_trees_wrapper(struct index_state *istate,
 	return ret < 0 ? ret : 0;
 }
 
+static int traverse_merge_trees(struct merge_options *opt,
+				struct tree_desc *t, struct traverse_info *info)
+{
+	struct rename_info *renames = &opt->priv->renames;
+	kh_ort_names_t names = { 0 }, *parent = renames->compact_names;
+	int ret;
+
+	/*
+	 * setup_path_info() normally rejects duplicate paths. Track all
+	 * siblings, even those seen before we reach the restart threshold.
+	 */
+	if (renames->compact_after)
+		renames->compact_names = &names;
+	if (renames->dir_rename_mask == 0 || renames->dir_rename_mask == 0x07)
+		ret = traverse_trees(NULL, 3, t, info);
+	else
+		ret = traverse_trees_wrapper(NULL, 3, t, info);
+	if (renames->compact_names) {
+		kh_release_ort_names(&names);
+		renames->compact_names = parent;
+	}
+	return ret;
+}
+
 static int setup_path_info(struct merge_options *opt,
 			   struct string_list_item *result,
 			   const char *current_dir_name,
@@ -1280,6 +1318,7 @@ static int collect_merge_info_callback(int n,
 	unsigned prev_dir_rename_mask = renames->dir_rename_mask;
 	unsigned filemask = mask & ~dirmask;
 	unsigned match_mask = 0; /* will be updated below */
+	int compact = 0;
 	unsigned mbase_null = !(mask & 1);
 	unsigned side1_null = !(mask & 2);
 	unsigned side2_null = !(mask & 4);
@@ -1339,6 +1378,30 @@ static int collect_merge_info_callback(int n,
 	p = names;
 	while (!p->mode)
 		p++;
+	if (renames->compact_names) {
+		int added;
+
+		kh_put_ort_names(renames->compact_names, p->path, &added);
+		if (!added) {
+			struct strbuf path = STRBUF_INIT;
+			int ret;
+
+			strbuf_addf(&path, "%s/%s", dirname, p->path);
+			ret = error(_("tree has duplicate entries for '%s'"), path.buf);
+			strbuf_release(&path);
+			return ret;
+		}
+		compact = strmap_get_size(&opti->paths) >= renames->compact_after;
+		/*
+		 * Once a cached restart is warranted, the path map will
+		 * be rebuilt. Unchanged trees and in-place edits can wait
+		 * because they cannot contribute any rename candidates.
+		 */
+		if (compact && (filemask == 0x07 || match_mask == 0x07)) {
+			renames->compact_omitted++;
+			return mask;
+		}
+	}
 	len = traverse_path_len(info, p->pathlen);
 
 	/* +1 in both of the following lines to include the NUL byte */
@@ -1413,19 +1476,31 @@ static int collect_merge_info_callback(int n,
 	collect_rename_info(opt, names, dirname, fullpath,
 			    filemask, dirmask, match_mask);
 
-	/*
-	 * None of the special cases above matched, so we have a
-	 * provisional conflict.  (Rename detection might allow us to
-	 * unconflict some more cases, but that comes later so all we can
-	 * do now is record the different non-null file hashes.)
-	 */
-	if (setup_path_info(opt, &pi, dirname, info->pathlen, fullpath,
-			    names, NULL, 0, df_conflict, filemask, dirmask, 0))
-		return -1; /* Quit traversing */
+	if (compact) {
+		/*
+		 * All additions and deletions still compete in the same
+		 * order. A forced, one-sided walk cannot defer a child,
+		 * so even directories need only a path until the restart.
+		 */
+		renames->compact_omitted++;
+		if (!dirmask)
+			return mask;
+		pi.string = fullpath;
+		ci = NULL;
+	} else {
+		/*
+		 * None of the special cases above matched, so we have
+		 * a provisional conflict. Rename detection may still
+		 * resolve some of these.
+		 */
+		if (setup_path_info(opt, &pi, dirname, info->pathlen, fullpath,
+				    names, NULL, 0, df_conflict, filemask, dirmask, 0))
+			return -1;
 
-	ci = pi.util;
-	VERIFY_CI(ci);
-	ci->match_mask = match_mask;
+		ci = pi.util;
+		VERIFY_CI(ci);
+		ci->match_mask = match_mask;
+	}
 
 	/* If dirmask, recurse into subdirectories */
 	if (dirmask) {
@@ -1448,7 +1523,8 @@ static int collect_merge_info_callback(int n,
 			 * Also defer recursing into new directories; set up a
 			 * few variables to let us do so.
 			 */
-			ci->match_mask = (7 - dirmask);
+			if (ci)
+				ci->match_mask = (7 - dirmask);
 			side = dirmask / 2;
 		}
 		if (renames->dir_rename_mask != 0x07 &&
@@ -1456,6 +1532,7 @@ static int collect_merge_info_callback(int n,
 		    renames->deferred[side].trivial_merges_okay &&
 		    !strset_contains(&renames->deferred[side].target_dirs,
 				     pi.string)) {
+			assert(ci);
 			strintmap_set(&renames->deferred[side].possible_trivial_merges,
 				      pi.string, renames->dir_rename_mask);
 			renames->dir_rename_mask = prev_dir_rename_mask;
@@ -1463,7 +1540,8 @@ static int collect_merge_info_callback(int n,
 		}
 
 		/* We need to recurse */
-		ci->match_mask &= filemask;
+		if (ci)
+			ci->match_mask &= filemask;
 		newinfo = *info;
 		newinfo.prev = info;
 		newinfo.name = p->path;
@@ -1498,11 +1576,7 @@ static int collect_merge_info_callback(int n,
 
 		original_dir_name = opti->current_dir_name;
 		opti->current_dir_name = pi.string;
-		if (renames->dir_rename_mask == 0 ||
-		    renames->dir_rename_mask == 0x07)
-			ret = traverse_trees(NULL, 3, t, &newinfo);
-		else
-			ret = traverse_trees_wrapper(NULL, 3, t, &newinfo);
+		ret = traverse_merge_trees(opt, t, &newinfo);
 		opti->current_dir_name = original_dir_name;
 		renames->dir_rename_mask = prev_dir_rename_mask;
 
@@ -1570,7 +1644,17 @@ static int handle_deferred_entries(struct merge_options *opt,
 	struct strmap_entry *entry;
 	int side, ret = 0;
 	int path_count_before, path_count_after = 0;
+	const int wanted_factor = 3;
+	int compact = opt->rename_search_workers > 0 &&
+		opt->detect_renames && !opt->show_rename_progress &&
+		!opt->priv->call_depth && !renames->redo_after_renames &&
+		!renames->needed_limit &&
+		strmap_empty(&renames->cached_pairs[1]) &&
+		strmap_empty(&renames->cached_pairs[2]) &&
+		strset_empty(&renames->cached_irrelevant[1]) &&
+		strset_empty(&renames->cached_irrelevant[2]);
 
+	renames->compact_omitted = 0;
 	path_count_before = strmap_get_size(&opt->priv->paths);
 	for (side = MERGE_SIDE1; side <= MERGE_SIDE2; side++) {
 		unsigned optimization_okay = 1;
@@ -1623,6 +1707,8 @@ static int handle_deferred_entries(struct merge_options *opt,
 			free(dir);
 		}
 		renames->deferred[side].trivial_merges_okay = optimization_okay;
+		if (compact && !optimization_okay)
+			renames->compact_after = st_mult(wanted_factor, path_count_before);
 		/*
 		 * We need to recurse into any directories in
 		 * possible_trivial_merges[side] found in target_dirs[side].
@@ -1681,19 +1767,18 @@ static int handle_deferred_entries(struct merge_options *opt,
 			ci->match_mask &= ci->filemask;
 			opt->priv->current_dir_name = path;
 			renames->dir_rename_mask = dir_rename_mask;
-			if (renames->dir_rename_mask == 0 ||
-			    renames->dir_rename_mask == 0x07)
-				ret = traverse_trees(NULL, 3, t, info);
-			else
-				ret = traverse_trees_wrapper(NULL, 3, t, info);
+			ret = traverse_merge_trees(opt, t, info);
 
 			for (i = MERGE_BASE; i <= MERGE_SIDE2; i++)
 				free(buf[i]);
 
 			if (ret < 0)
-				return ret;
+				break;
 		}
+		renames->compact_after = 0;
 		strintmap_clear(&copy);
+		if (ret < 0)
+			return ret;
 		strintmap_for_each_entry(&renames->deferred[side].possible_trivial_merges,
 					 &iter, entry) {
 			const char *path = entry->key;
@@ -1710,6 +1795,9 @@ static int handle_deferred_entries(struct merge_options *opt,
 		if (!optimization_okay || path_count_after)
 			path_count_after = strmap_get_size(&opt->priv->paths);
 	}
+	if (renames->compact_omitted)
+		trace2_data_intmax("merge", opt->repo, "compact/omitted",
+				   renames->compact_omitted);
 	if (path_count_after) {
 		/*
 		 * The choice of wanted_factor here does not affect
@@ -1722,8 +1810,6 @@ static int handle_deferred_entries(struct merge_options *opt,
 		 * 3; see the commit message when this was introduced for
 		 * back of the envelope calculations for this ratio.
 		 */
-		const int wanted_factor = 3;
-
 		/* We should only redo collect_merge_info one time */
 		assert(renames->redo_after_renames == 0);
 
@@ -4244,6 +4330,16 @@ static int detect_and_process_renames(struct merge_options *opt)
 	if (renames->needed_limit) {
 		renames->cached_pairs_valid_side = 0;
 		renames->redo_after_renames = 0;
+		if (renames->compact_omitted) {
+			/*
+			 * A partial search cannot seed the cached restart.
+			 * Retry with a complete path map and no cached pairs.
+			 * needed_limit disables compact collection on retry.
+			 */
+			trace2_data_intmax("merge", opt->repo, "compact/retry", 1);
+			trace2_region_leave("merge", "regular renames", opt->repo);
+			goto cleanup;
+		}
 	}
 	if (renames->redo_after_renames && detection_run) {
 		int i, side;
@@ -5949,7 +6045,10 @@ redo:
 	trace2_region_enter("merge", "renames", opt->repo);
 	result->clean = detect_and_process_renames(opt);
 	trace2_region_leave("merge", "renames", opt->repo);
-	if (opt->priv->renames.redo_after_renames == 2) {
+	if (opt->priv->renames.redo_after_renames == 2 ||
+	    opt->priv->renames.compact_omitted) {
+		assert(opt->priv->renames.redo_after_renames == 2 ||
+		       opt->priv->renames.needed_limit);
 		trace2_region_enter("merge", "reset_maps", opt->repo);
 		clear_or_reinit_internal_opts(opt->priv, 1);
 		trace2_region_leave("merge", "reset_maps", opt->repo);
