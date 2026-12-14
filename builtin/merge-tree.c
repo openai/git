@@ -444,7 +444,7 @@ static int merge_tree_worker_config(const char *key, const char *value,
 }
 
 /* A repository cannot request extra processes through its local config. */
-static int UNUSED read_worker_count(const char *key)
+static int read_worker_count(const char *key)
 {
 	struct worker_limit limit = { .key = key };
 
@@ -698,6 +698,9 @@ int cmd_merge_tree(int argc,
 	die_for_incompatible_opt2(quiet, "--quiet", o.name_only, "--name-only");
 	die_for_incompatible_opt2(quiet, "--quiet", o.use_stdin, "--stdin");
 	die_for_incompatible_opt2(quiet, "--quiet", !line_termination, "-z");
+
+	o.merge_options.deletion_scan_workers =
+		read_worker_count("merge.deletionscanworkers");
 
 	if (xopts.nr && o.mode == MODE_TRIVIAL)
 		die(_("--trivial-merge is incompatible with all other options"));
