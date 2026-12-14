@@ -1,6 +1,11 @@
 #define USE_THE_REPOSITORY_VARIABLE
 
 #include "builtin.h"
+#include "attr.h"
+#include "path.h"
+#include "promisor-remote.h"
+#include "read-cache-ll.h"
+#include "replace-object.h"
 #include "environment.h"
 #include "tree-walk.h"
 #include "xdiff-interface.h"
@@ -419,6 +424,90 @@ struct merge_tree_options {
 	struct merge_options merge_options;
 };
 
+/* A stage opts in by requesting its own protected configuration key. */
+struct worker_limit {
+	const char *key;
+	int count;
+};
+
+static int merge_tree_worker_config(const char *key, const char *value,
+				    const struct config_context *ctx, void *data)
+{
+	struct worker_limit *limit = data;
+
+	if (strcmp(key, limit->key))
+		return 0;
+	limit->count = git_config_int(key, value, ctx->kvi);
+	if (limit->count < 0 || limit->count > MERGE_MAX_RENAME_WORKERS)
+		die(_("%s must be between 0 and %d"), key, MERGE_MAX_RENAME_WORKERS);
+	return 0;
+}
+
+/* A repository cannot request extra processes through its local config. */
+static int UNUSED read_worker_count(const char *key)
+{
+	struct worker_limit limit = { .key = key };
+
+	git_protected_config(merge_tree_worker_config, &limit);
+	return limit.count;
+}
+
+#ifdef HAVE_MERGE_RENAME_WORKERS
+/*
+ * Opening a pipe or device can block or consume another merge request.
+ * Also avoid aliases of standard input when it is a regular file.
+ * On macOS /dev/stdin has its own device number but shares stdin's
+ * inode and offset, so an inode match alone rules out speculation.
+ */
+static int can_read_worker_attributes(const char *path)
+{
+	struct stat st, input;
+
+	if (!path || !strcmp(path, "/dev/null"))
+		return 1;
+	if (stat(path, &st))
+		return errno == ENOENT || errno == ENOTDIR;
+	return S_ISREG(st.st_mode) && !fstat(STDIN_FILENO, &input) &&
+		st.st_ino != input.st_ino;
+}
+
+/*
+ * Children inherit repository state at fork. They must never fetch,
+ * read the next --stdin record or consult a changing index.
+ */
+static int can_use_rename_workers(const struct merge_options *opt)
+{
+	struct repository *r = opt->repo;
+	char *info;
+	int safe;
+
+	if (!opt->detect_renames || opt->renormalize || opt->mergeability_only ||
+	    opt->subtree_shift || !is_bare_repository(r) ||
+	    repo_has_promisor_remote(r) || (r->index && r->index->cache_nr) ||
+	    getenv("GIT_BASENAME_FACTOR") || getenv(GIT_ATTR_SOURCE_ENVIRONMENT) ||
+	    git_attr_tree)
+		return 0;
+	if (replace_refs_enabled(r)) {
+		prepare_replace_object(r);
+		if (oidmap_get_size(&r->objects->replace_map))
+			return 0;
+	}
+
+	info = repo_git_path(r, INFOATTRIBUTES_FILE);
+	safe = can_read_worker_attributes(info) &&
+		can_read_worker_attributes(git_attr_global_file()) &&
+		(!git_attr_system_is_enabled() ||
+		 can_read_worker_attributes(git_attr_system_file()));
+	free(info);
+	return safe;
+}
+#else
+static int can_use_rename_workers(const struct merge_options *opt UNUSED)
+{
+	return 0;
+}
+#endif
+
 static int real_merge(struct merge_tree_options *o,
 		      const char *merge_base,
 		      const char *branch1, const char *branch2,
@@ -432,6 +521,11 @@ static int real_merge(struct merge_tree_options *o,
 
 	copy_merge_options(&opt, &o->merge_options);
 	opt.show_rename_progress = 0;
+	if ((opt.deletion_scan_workers || opt.rename_search_workers) &&
+	    !can_use_rename_workers(&opt)) {
+		opt.deletion_scan_workers = 0;
+		opt.rename_search_workers = 0;
+	}
 
 	opt.branch1 = branch1;
 	opt.branch2 = branch2;
