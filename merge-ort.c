@@ -1315,11 +1315,15 @@ struct tree_job {
 	unsigned ready;
 };
 
+/* Readers may use a slot only after its writer publishes TREE_READY. */
+enum tree_slot_state { TREE_EMPTY, TREE_WRITING, TREE_READY };
+
 /* A published slot and its bytes remain valid until the walk ends. */
 struct raw_tree_slot {
 	struct object_id oid;
 	unsigned offset, size;
-	enum { TREE_EMPTY, TREE_WRITING, TREE_READY } state;
+	/* Use integer storage for atomic operations on tree_slot_state. */
+	unsigned state;
 };
 
 /*
@@ -1354,7 +1358,7 @@ static struct raw_tree_slot *tree_cache_slot(struct tree_batch *batch,
 
 	for (int i = 0; i < 16; i++) {
 		struct raw_tree_slot *slot = &batch->slots[(h + i) & (TREE_SLOTS - 1)];
-		int state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+		unsigned state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
 
 		if (state == TREE_EMPTY) {
 			if (!insert)
