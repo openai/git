@@ -245,3 +245,134 @@ int diffcore_count_changes(struct repository *r,
 	*literal_added = la;
 	return 0;
 }
+
+/*
+ * One posting for each source variant containing a given Git span hash.
+ * The byte count is exactly the count used by diffcore_count_changes().
+ * The probe indexes binary and text interpretations separately. During
+ * ordinary scoring a source has only its path-specific interpretation.
+ */
+struct source_posting {
+	unsigned int variant;
+	unsigned int bytes;
+	/* One-based offset into postings. Zero ends the list. */
+	unsigned int next;
+};
+
+/*
+ * Sources outlive a single destination in the exhaustive search. The
+ * destination counts are scratch space, reset at the hashes actually
+ * touched, so we never need to sort or retain a destination's histogram.
+ */
+struct rename_span_index {
+	struct source_posting *postings;
+	size_t nr, alloc;
+	/* One-based offsets. The source byte budget bounds every chain. */
+	unsigned int first[HASHBASE];
+	unsigned int dst_bytes[HASHBASE];
+	unsigned int touched[HASHBASE];
+	unsigned int nr_touched;
+	/* Remaining bytes we can lose and still meet the minimum score. */
+	long allowance;
+};
+
+static inline void count_destination_span(struct rename_span_index *idx,
+					  unsigned int hash, unsigned int bytes)
+{
+	if (!idx->first[hash]) {
+		idx->allowance -= bytes;
+		return;
+	}
+	if (!idx->dst_bytes[hash])
+		idx->touched[idx->nr_touched++] = hash;
+	idx->dst_bytes[hash] += bytes;
+}
+
+struct rename_span_index *new_rename_span_index(void)
+{
+	struct rename_span_index *idx;
+	CALLOC_ARRAY(idx, 1);
+	return idx;
+}
+
+void index_rename_source(struct repository *r, struct rename_span_index *idx,
+			 struct diff_filespec *one, int src)
+{
+	struct spanhash_top *table = one->cnt_data;
+	struct spanhash *s;
+
+	if (!table)
+		one->cnt_data = table = hash_chars(r, one);
+	for (s = table->data; s->cnt; s++) {
+		struct source_posting *p;
+		ALLOC_GROW(idx->postings, idx->nr + 1, idx->alloc);
+		p = &idx->postings[idx->nr++];
+		p->variant = src;
+		p->bytes = s->cnt;
+		p->next = idx->first[s->hashval];
+		idx->first[s->hashval] = idx->nr;
+	}
+}
+
+int count_rename_overlap(struct repository *r, struct rename_span_index *idx,
+			 struct diff_filespec *two, unsigned long *copied,
+			 int threshold, int verify)
+{
+	/*
+	 * Bytes with no hash in ANY compatible source cannot be copied.
+	 * If even crediting every remaining byte would miss the threshold,
+	 * skip the whole destination. In verification mode compute the
+	 * full scores even when the bound rejects the row. The caller's
+	 * size limits keep the product exact in both scorers.
+	 */
+	const uint64_t unit = (uint64_t)MAX_SCORE;
+
+	idx->allowance = two->size -
+		((uint64_t)two->size * threshold + unit - 1) / unit;
+
+	if (two->cnt_data) {
+		/* Basename matching may already have computed this table. */
+		struct spanhash_top *table = two->cnt_data;
+		struct spanhash *s;
+		for (s = table->data; s->cnt; s++)
+			count_destination_span(idx, s->hashval, s->cnt);
+	} else {
+		struct span_reader reader = { .buf = two->data, .left = two->size };
+		unsigned int hash;
+		int n;
+
+		reader.is_text = !diff_filespec_is_binary(r, two);
+		while ((n = next_span(&reader, &hash)) != 0) {
+			count_destination_span(idx, hash, n);
+			if (idx->allowance < 0 && !verify)
+				break;
+		}
+	}
+
+	/*
+	 * diffcore_count_changes() adds the smaller source and destination
+	 * byte count for each shared hash. Visiting by hash lets a single
+	 * destination scan compute the same sum for every indexed source.
+	 */
+	while (idx->nr_touched) {
+		unsigned int h = idx->touched[--idx->nr_touched];
+		unsigned int pos = idx->first[h], d = idx->dst_bytes[h];
+		idx->dst_bytes[h] = 0;
+		if (idx->allowance < 0 && !verify)
+			continue;
+		while (pos) {
+			const struct source_posting *p = &idx->postings[pos - 1];
+			copied[p->variant] += d < p->bytes ? d : p->bytes;
+			pos = p->next;
+		}
+	}
+	return idx->allowance < 0;
+}
+
+void free_rename_span_index(struct rename_span_index *idx)
+{
+	if (!idx)
+		return;
+	free(idx->postings);
+	free(idx);
+}
