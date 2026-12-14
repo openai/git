@@ -101,4 +101,17 @@ do
 	done
 done
 
+test_expect_success 'read packed objects through an alternate' '
+	git clone --bare --shared repo.git shared.git
+'
+
+for workers in 0 4
+do
+	test_perf "edit/delete with a packed alternate and $workers deletion workers" "
+		git -C shared.git -c merge.deletionScanWorkers=$workers \
+			merge-tree deleted topic >/dev/null ||
+		test \$? = 1
+	"
+done
+
 test_done

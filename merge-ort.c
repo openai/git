@@ -1868,7 +1868,8 @@ static int proof_open_tree(struct proof_worker *w, const struct object_id *oid,
 	oi.contentp = buf;
 	w->counts.tree_reads++;
 	if (odb_read_object_info_extended(w->repo->objects, oid, &oi,
-					  OBJECT_INFO_FOR_PREFETCH) ||
+					  OBJECT_INFO_FOR_PREFETCH |
+					  OBJECT_INFO_QUICK_ALTERNATES) ||
 	    type != OBJ_TREE ||
 	    init_tree_desc_gently(t, oid, *buf, size, 0))
 		return refuse_proof(w->batch, PROOF_TREE);
