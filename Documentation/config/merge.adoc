@@ -75,10 +75,10 @@ rename candidates in parallel. The main process ranks the results
 in the original order. Failed scoring falls back to serial comparison.
 +
 The default is 0 (disabled). Values from 1 through 16 opt in. This
-setting is only respected in protected configuration (see
-<<SCOPES>>). Use it only with a complete, immutable bare repository
-on 64-bit Linux or macOS. A partial clone, active replacement objects
-or a build without native shared mappings disables the workers.
+setting is only respected in protected configuration (system, global
+and command scopes). Use it only with a complete, immutable bare
+repository on 64-bit Linux or macOS. A partial clone, active replacement
+objects or a build without native shared mappings disables the workers.
 Additional processes can increase total CPU and memory use,
 especially with concurrent merges.
 
