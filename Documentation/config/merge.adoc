@@ -61,6 +61,27 @@ startup costs can outweigh the savings on small merges.
 	currently defaults to 7000.  This setting has no effect if
 	rename detection is turned off.
 
+`merge.renameSearchWorkers`::
+	For `git merge-tree --write-tree`, use up to this many child
+	processes to help search for renames when a tree walk is
+	required. The similarity threshold and `merge.renameLimit`
+	still apply.
++
+During a forced tree walk, up to three workers read trees ahead of
+the main process, which still collects candidates in traversal order.
+The shared cache reserves 256 MiB for tree data plus space for its
+index and queue. Once the walk finishes, workers can score inexact
+rename candidates in parallel. The main process ranks the results
+in the original order. Failed scoring falls back to serial comparison.
++
+The default is 0 (disabled). Values from 1 through 16 opt in. This
+setting is only respected in protected configuration (see
+<<SCOPES>>). Use it only with a complete, immutable bare repository
+on 64-bit Linux or macOS. A partial clone, active replacement objects
+or a build without native shared mappings disables the workers.
+Additional processes can increase total CPU and memory use,
+especially with concurrent merges.
+
 `merge.renames`::
 	Whether Git detects renames.  If set to `false`, rename detection
 	is disabled. If set to `true`, basic rename detection is enabled.
