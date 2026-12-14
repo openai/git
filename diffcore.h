@@ -233,6 +233,19 @@ void diff_debug_queue(const char *, struct diff_queue_struct *);
 #define diff_debug_queue(a,b) do { /* nothing */ } while (0)
 #endif
 
+/*
+ * During merge-ort's optional deletion probe, index regular source blobs
+ * from the merge base. A NULL index requires ordinary rename detection.
+ * ort_proof_excludes() returns 1 for a proven nonmatch, 0 for a possible
+ * match and -1 for incomplete evidence. Treat the latter two alike.
+ */
+struct ort_proof_index;
+struct ort_proof_index *ort_proof_index_new(struct repository *r,
+					    const struct object_id *sources,
+					    size_t nr, int threshold);
+int ort_proof_excludes(struct ort_proof_index *idx, const struct object_id *dst);
+void ort_proof_index_free(struct ort_proof_index *idx);
+
 /* The rename matcher can reuse a fixed source index across destinations. */
 struct rename_span_index;
 struct rename_span_index *new_rename_span_index(void);
