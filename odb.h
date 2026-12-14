@@ -446,6 +446,13 @@ enum object_info_flags {
 	OBJECT_INFO_SECOND_READ = (1 << 4),
 
 	/*
+	 * Allow cached loose-object misses before trying an alternate,
+	 * even when reading object contents. Only safe with stable object
+	 * stores or when the caller can tolerate stale negative results.
+	 */
+	OBJECT_INFO_QUICK_ALTERNATES = (1 << 5),
+
+	/*
 	 * This is meant for bulk prefetching of missing blobs in a partial
 	 * clone. Implies OBJECT_INFO_SKIP_FETCH_OBJECT and OBJECT_INFO_QUICK.
 	 */
