@@ -47,10 +47,10 @@ include::fmt-merge-msg.adoc[]
 	similarity threshold and `merge.renameLimit` still apply.
 +
 The default is 0 (disabled). Values from 1 through 16 opt in. This
-setting is only respected in protected configuration (see
-<<SCOPES>>). Use it only with a complete, immutable bare repository
-on 64-bit Linux or macOS. A partial clone, active replacement objects
-or a build without native shared mappings disables the scan. Worker
+setting is only respected in protected configuration (system, global
+and command scopes). Use it only with a complete, immutable bare
+repository on 64-bit Linux or macOS. A partial clone, active replacement
+objects or a build without native shared mappings disables the scan. Worker
 startup costs can outweigh the savings on small merges.
 
 `merge.renameLimit`::
