@@ -39,6 +39,20 @@
 
 include::fmt-merge-msg.adoc[]
 
+`merge.deletionScanWorkers`::
+	For `git merge-tree --write-tree`, use up to this many child
+	processes to check whether missing paths can be treated as
+	deletions before collecting all rename candidates. A possible
+	match or incomplete scan leaves rename detection to Git. The
+	similarity threshold and `merge.renameLimit` still apply.
++
+The default is 0 (disabled). Values from 1 through 16 opt in. This
+setting is only respected in protected configuration (see
+<<SCOPES>>). Use it only with a complete, immutable bare repository
+on 64-bit Linux or macOS. A partial clone, active replacement objects
+or a build without native shared mappings disables the scan. Worker
+startup costs can outweigh the savings on small merges.
+
 `merge.renameLimit`::
 	The number of files to consider in the exhaustive portion of
 	rename detection during a merge.  If not specified, defaults
