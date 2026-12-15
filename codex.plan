@@ -29,6 +29,7 @@
 	topic = refs/heads/tb/codex/windows-longpaths
 	topic = refs/heads/sl/codex/posix-pack-performance
 	topic = refs/heads/tb/codex/mingit-2561
+	topic = refs/heads/zd/codex/ort-early-deletions
 
 [branch "tb/codex/automation"]
 	remote = .
@@ -218,3 +219,10 @@
 	source-tip = 6b657b79020038ecd26753c3e2341c24be0ff772
 	source-base = 23808c7d6c7327bd79bcc9fab27d0d81bda588c3
 	merge = refs/heads/sl/codex/posix-pack-performance
+
+[branch "zd/codex/ort-early-deletions"]
+	remote = .
+	source-ref = refs/heads/zd/codex/ort-early-deletions
+	source-tip = 9021649872911f2af4b9e9e87047ea115df4e0c4
+	source-base = 28ddb448996a952134ccce4b794b1b603e24eb52
+	merge = refs/heads/master
