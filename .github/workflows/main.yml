@@ -1,548 +1,630 @@
-name: CI
+name: Build Codex Git with ordered rename detection
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        type: string
+        required: true
+        default: adb7f5e0b2e682057ccad47b8e2704a5f85e4f8e
+      recipe_sha:
+        type: string
+        required: true
+        default: 8ae76826cb0464de2160711048d31a506322aa63
+      version:
+        type: string
+        required: true
+        default: v2.56.1-openai.160.gadb7f5e0b2e6
+      upstream_tag:
+        type: string
+        required: true
+        default: v2.56.1
 
-env:
-  DEVELOPER: 1
+permissions:
+  contents: read
 
-# For pull requests, only the latest workflow run is allowed to proceed.
-# Older runs are canceled when a new revision is pushed.
-#
-# For pushes, if more than one workflow run is triggered for the very same
-# commit hash (which happens when multiple branches point to the same commit),
-# only the first one is allowed to run. This allows a successful completion of
-# the first run to be reused in the second run via the `skip-if-redundant`
-# logic in the `config` job.
-#
-# For more details about the `concurrency` attribute, see:
-# https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#concurrency
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: codex-renames-build-${{ github.repository }}-${{ github.sha }}
+  cancel-in-progress: false
 
 jobs:
-  ci-config:
-    name: config
-    if: vars.CI_BRANCHES == '' || contains(vars.CI_BRANCHES, github.ref_name)
-    runs-on: ubuntu-latest
+  publication:
+    name: Verify controller publication
+    runs-on: ubuntu-24.04
+    if: inputs.source_sha == '' && github.event.deleted == false
     outputs:
-      enabled: ${{ steps.check-ref.outputs.enabled }}${{ steps.skip-if-redundant.outputs.enabled }}
-      skip_concurrent: ${{ steps.check-ref.outputs.skip_concurrent }}
+      published: ${{ steps.verify.outputs.published }}
     steps:
-      - name: try to clone ci-config branch
+      - name: Check the published controller output
+        id: verify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git -c protocol.version=2 clone \
-            --no-tags \
-            --single-branch \
-            -b ci-config \
-            --depth 1 \
-            --no-checkout \
-            --filter=blob:none \
-            https://github.com/${{ github.repository }} \
-            config-repo &&
-          cd config-repo &&
-          git checkout HEAD -- ci/config || : ignore
-      - id: check-ref
-        name: check whether CI is enabled for ref
-        run: |
-          enabled=yes
-          if test -x config-repo/ci/config/allow-ref
+          set -euo pipefail
+          case "$GITHUB_REF" in
+          refs/heads/codex)
+            output_key=codex.output-tip
+            ;;
+          refs/heads/codex-unstable)
+            output_key=codex-unstable.output-tip
+            ;;
+          *)
+            printf 'unexpected release ref: %s\n' "$GITHUB_REF" >&2
+            exit 1
+            ;;
+          esac
+
+          meta=$(gh api \
+            "repos/$GITHUB_REPOSITORY/git/ref/heads/meta" \
+            --jq '.object.sha')
+          recorded=$(gh api \
+            "repos/$GITHUB_REPOSITORY/contents/codex.config?ref=$meta" \
+            -H 'Accept: application/vnd.github.raw+json' |
+            git config --no-includes --file /dev/stdin \
+              --get "$output_key")
+
+          if test "$GITHUB_SHA" = "$recorded"
           then
-            echo "::warning::ci/config/allow-ref is deprecated; use CI_BRANCHES instead"
-            if ! config-repo/ci/config/allow-ref '${{ github.ref }}'
+            printf 'published=true\n' >>"$GITHUB_OUTPUT"
+            printf 'Releasing controller-published commit %s.\n' "$GITHUB_SHA"
+          else
+            printf 'published=false\n' >>"$GITHUB_OUTPUT"
+            printf 'Skipping non-controller publication %s.\n' "$GITHUB_SHA"
+          fi
+
+  version:
+    name: Determine version
+    needs: publication
+    if: ${{ !cancelled() && (inputs.source_sha != '' || needs.publication.outputs.published == 'true') }}
+    runs-on: ubuntu-24.04
+    outputs:
+      describe: ${{ steps.version.outputs.describe }}
+      upstream_tag: ${{ inputs.upstream_tag || steps.version.outputs.upstream_tag }}
+      version: ${{ inputs.version || steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: inputs.source_sha == ''
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Derive OpenAI version from git describe
+        if: inputs.source_sha == ''
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          describe="$(git describe \
+            --match 'v[0-9]*' \
+            --exclude 'v*-openai.*' \
+            --long \
+            --always \
+            --abbrev=12 \
+            "$GITHUB_SHA")"
+
+          if [[ "$describe" =~ ^(.+)-([0-9]+)-g([0-9a-f]+)$ ]]
+          then
+            upstream_tag="${BASH_REMATCH[1]}"
+            version="$upstream_tag-openai.${BASH_REMATCH[2]}.g${BASH_REMATCH[3]}"
+          else
+            upstream_tag=
+            version="openai-$describe"
+          fi
+          if test "$GITHUB_REF_NAME" = codex-unstable
+          then version="$version.codex-unstable"
+          fi
+          git check-ref-format "refs/tags/$version"
+          printf 'describe=%s\n' "$describe" | tee -a "$GITHUB_OUTPUT"
+          printf 'upstream_tag=%s\n' "$upstream_tag" | tee -a "$GITHUB_OUTPUT"
+          printf 'version=%s\n' "$version" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Validate requested build inputs
+        if: inputs.source_sha != ''
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          RECIPE_SHA: ${{ inputs.recipe_sha }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$RECIPE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+
+  build:
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
+    name: ${{ matrix.name }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+      RECIPE_SHA: ${{ inputs.recipe_sha || github.sha }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-15
+            target_platform: macOS
+            asset_platform: macOS
+            arch: arm64
+            binary: /tmp/build/git/bin/git
+            file_pattern: Mach-O 64-bit executable arm64
+            has_gcm: false
+            lto: thin
+            profile_format: LLVM
+            llvm_profdata: xcrun llvm-profdata
+          - name: macOS x64
+            os: macos-15-intel
+            target_platform: macOS
+            asset_platform: macOS
+            arch: x64
+            binary: /tmp/build/git/bin/git
+            file_pattern: Mach-O 64-bit executable x86_64
+            has_gcm: false
+            lto: thin
+            profile_format: LLVM
+            llvm_profdata: xcrun llvm-profdata
+          # Keep arm64 builds native so release smoke tests can execute them.
+          - name: Linux arm64
+            os: ubuntu-22.04-arm
+            target_platform: ubuntu
+            asset_platform: ubuntu
+            arch: arm64
+            binary: /tmp/build/git/bin/git
+            file_pattern: ELF 64-bit.*ARM aarch64
+            has_gcm: false
+            lto: auto
+            profile_format: GCC
+          - name: Linux x64
+            os: ubuntu-22.04
+            target_platform: ubuntu
+            asset_platform: ubuntu
+            arch: x64
+            binary: /tmp/build/git/bin/git
+            file_pattern: ELF 64-bit.*x86-64
+            has_gcm: false
+            lto: auto
+            profile_format: GCC
+          - name: Windows arm64
+            os: windows-11-arm
+            target_platform: win32
+            asset_platform: windows
+            arch: arm64
+            binary: /tmp/build/git/clangarm64/bin/git.exe
+            file_pattern: PE32\+.*ARM64
+            has_gcm: true
+            lto: thin
+            profile_format: LLVM
+            llvm_profdata: llvm-profdata
+            sdk_repository: git-for-windows/git-sdk-arm64
+            sdk_ref: 1df87f50bf4599028e97d8c18c77abfd2c92385a
+            mingw_dir: clangarm64
+            mingit_arch: arm64
+            mingit_filename: MinGit-2.56.1.2-arm64.zip
+            mingit_url: https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-arm64.zip
+            mingit_sha256: 84ae1d8b39131a6ad363004a3681cc9fa7490ce8eb82bc4f956fa047a2701caf
+          - name: Windows x64
+            os: windows-2025
+            target_platform: win32
+            asset_platform: windows
+            arch: x64
+            binary: /tmp/build/git/ucrt64/bin/git.exe
+            file_pattern: PE32\+.*x86-64
+            has_gcm: true
+            lto: auto
+            profile_format: GCC
+            sdk_repository: git-for-windows/git-sdk-64
+            sdk_ref: f68b4e1609a0e7e6e3d086949870ee931ed53320
+            mingw_dir: ucrt64
+            mingit_arch: amd64
+            mingit_filename: MinGit-2.56.1.2-64-bit.zip
+            mingit_url: https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip
+            mingit_sha256: e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28
+
+    steps:
+      - name: Check out the release helpers from the recipe
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: openai/git
+          ref: ${{ inputs.recipe_sha || github.sha }}
+          path: release-tooling
+          sparse-checkout: |
+            .github/workflows/git-release-manifest.sh
+            .github/workflows/codex-build-zlib-ng.sh
+            .github/workflows/zlib-ng-init.patch
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # Keep the packaging contract, dependency pins, and platform build logic
+      # aligned with the artifacts already consumed by Codex and GitHub Desktop.
+      - name: Check out Dugite Native
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: dreynaud-oai/dugite-native
+          ref: b6f4473557acb85433fdf9deffe0854a34fd9cc5
+          path: dugite-native
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out this Git revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          path: dugite-native/git
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Give the source an immutable package version
+        shell: bash
+        working-directory: dugite-native/git
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          git \
+            -c 'user.name=github-actions[bot]' \
+            -c 'user.email=41898282+github-actions[bot]@users.noreply.github.com' \
+            tag -a "$VERSION" -m "$VERSION"
+
+      - name: Install OpenAI build configuration
+        shell: bash
+        working-directory: dugite-native/git
+        run: cp config.mak.openai config.mak
+
+      # Match Dugite Native's compatibility choice for its macOS x64 build.
+      - name: Select Xcode 16.4
+        if: matrix.target_platform == 'macOS' && matrix.arch == 'x64'
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app/Contents/Developer/
+          sudo rm -rf /Library/Developer/CommandLineTools
+
+      - name: Install Linux build dependencies
+        if: matrix.target_platform == 'ubuntu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            autoconf \
+            automake \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            gettext \
+            jq \
+            lsb-release \
+            pkg-config
+
+      - name: Install Linux x64 build dependencies
+        if: matrix.target_platform == 'ubuntu' && matrix.arch == 'x64'
+        run: |
+          sudo apt-get install -y \
+            libcurl4-gnutls-dev \
+            libexpat1-dev \
+            libssl-dev \
+            zlib1g-dev
+
+      - name: Install Linux arm64 build dependencies
+        if: matrix.target_platform == 'ubuntu' && matrix.arch == 'arm64'
+        run: |
+          sudo apt-get install -y \
+            binutils-aarch64-linux-gnu \
+            gcc-aarch64-linux-gnu \
+            libcurl4-gnutls-dev \
+            libexpat1-dev \
+            libssl-dev \
+            zlib1g-dev
+
+      # Dugite Native currently pins MinGit 2.53. Keep its build script and
+      # dependency schema, but match the runtime to the Git series we compile.
+      - name: Select the matching MinGit runtime
+        if: matrix.target_platform == 'win32'
+        shell: bash
+        working-directory: dugite-native
+        env:
+          MINGIT_ARCH: ${{ matrix.mingit_arch }}
+          MINGIT_FILENAME: ${{ matrix.mingit_filename }}
+          MINGIT_SHA256: ${{ matrix.mingit_sha256 }}
+          MINGIT_URL: ${{ matrix.mingit_url }}
+          MINGIT_VERSION: v2.56.1
+          SOURCE_UPSTREAM_TAG: ${{ needs.version.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          test "$SOURCE_UPSTREAM_TAG" = "$MINGIT_VERSION"
+          updated="$(mktemp)"
+          jq \
+            --arg arch "$MINGIT_ARCH" \
+            --arg checksum "$MINGIT_SHA256" \
+            --arg filename "$MINGIT_FILENAME" \
+            --arg url "$MINGIT_URL" \
+            --arg version "$MINGIT_VERSION" \
+            '.git.version = $version |
+             (.git.files[] |
+                select(.platform == "windows" and .arch == $arch)) |=
+               (.filename = $filename |
+                .url = $url |
+                .checksum = $checksum)' \
+            dependencies.json >"$updated"
+          mv "$updated" dependencies.json
+
+          # Dugite still installs Git LFS under mingw64 on x64. MinGit
+          # now looks for helpers under ucrt64.
+          if test "$MINGIT_ARCH" = amd64
+          then
+            grep -Fxq '    MINGW_DIR="mingw64"' script/build-win32.sh
+            sed -i 's/^    MINGW_DIR="mingw64"$/    MINGW_DIR="ucrt64"/' script/build-win32.sh
+          fi
+
+      # Codex does not configure or invoke GCM on macOS or Linux. The
+      # self-contained .NET payload accounts for most of those bundles, while
+      # Windows MinGit configures credential.helper=manager and must retain it.
+      - name: Omit unused GCM from POSIX bundles
+        if: matrix.target_platform != 'win32'
+        shell: bash
+        working-directory: dugite-native
+        run: |
+          set -euo pipefail
+          updated="$(mktemp)"
+          jq '."git-credential-manager".files = []' \
+            dependencies.json >"$updated"
+          mv "$updated" dependencies.json
+
+      # Use the SDK matching each MinGit archive. Dugite also needs
+      # the SDK's unzip when it unpacks MinGit and Git LFS.
+      - name: Check out the pinned Windows SDK
+        if: matrix.target_platform == 'win32'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ matrix.sdk_repository }}
+          ref: ${{ matrix.sdk_ref }}
+          path: windows-sdk
+          persist-credentials: false
+
+      - name: Select the pinned Windows SDK
+        if: matrix.target_platform == 'win32'
+        shell: bash
+        env:
+          MINGW_DIR: ${{ matrix.mingw_dir }}
+        run: |
+          set -euo pipefail
+          for directory in usr/bin/core_perl usr/bin "$MINGW_DIR/bin"
+          do
+            cygpath -w "$GITHUB_WORKSPACE/windows-sdk/$directory" >>"$GITHUB_PATH"
+          done
+          printf 'MSYSTEM=%s\nLC_CTYPE=C.UTF-8\n' "${MINGW_DIR^^}" >>"$GITHUB_ENV"
+
+      - name: Build zlib-ng
+        shell: bash
+        run: bash release-tooling/.github/workflows/codex-build-zlib-ng.sh
+
+      # Build an instrumented Git, run a representative local workload, then
+      # rebuild with its profile. Keep Git's optional Rust library disabled
+      # until its Makefile can direct Cargo at these targets.
+      - name: Build the Dugite Native distribution
+        shell: bash
+        working-directory: dugite-native
+        env:
+          NO_RUST: 1
+          OPENAI_LLVM_PROFDATA: ${{ matrix.llvm_profdata }}
+          OPENAI_LTO: ${{ matrix.lto }}
+          OPENAI_PROFILE: BUILD
+          OPENAI_PROFILE_FORMAT: ${{ matrix.profile_format }}
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          script/build.sh
+
+      # Dugite Native compiles its Git submodule on macOS and Linux. On
+      # Windows it starts from MinGit, so replace MinGit's Git programs with
+      # the build from this repository while retaining the portable runtime.
+      # MinGit omits dashed builtin aliases; installing them as copies would
+      # add hundreds of redundant MiB to the archive.
+      - name: Install this Git build into the Windows distribution
+        if: matrix.target_platform == 'win32'
+        shell: bash
+        working-directory: dugite-native/git
+        env:
+          MINGW_DIR: ${{ matrix.mingw_dir }}
+          OPENAI_LLVM_PROFDATA: ${{ matrix.llvm_profdata }}
+          OPENAI_LTO: ${{ matrix.lto }}
+          OPENAI_PROFILE_FORMAT: ${{ matrix.profile_format }}
+        run: |
+          set -euo pipefail
+
+          make_args=(
+            "prefix=/$MINGW_DIR"
+            "MINGW_PREFIX=/$MINGW_DIR"
+            NO_PERL=YesPlease
+            NO_RUST=YesPlease
+            NO_TCLTK=YesPlease
+            NO_GETTEXT=YesPlease
+            NO_INSTALL_HARDLINKS=YesPlease
+            NO_CROSS_DIRECTORY_HARDLINKS=YesPlease
+            SKIP_DASHED_BUILT_INS=YesPlease
+          )
+          jobs="${NUMBER_OF_PROCESSORS:-2}"
+          make -j"$jobs" "${make_args[@]}" OPENAI_PROFILE=BUILD all
+          make "${make_args[@]}" OPENAI_PROFILE=USE DESTDIR=/tmp/build/git strip install
+
+          # MinGit ships Bash as sh.exe. Hooks using /usr/bin/env bash need both names.
+          cp /tmp/build/git/usr/bin/sh.exe /tmp/build/git/usr/bin/bash.exe
+
+      - name: Verify distribution layout and provenance
+        shell: bash
+        env:
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+          MINGW_DIR: ${{ matrix.mingw_dir }}
+          GIT_BINARY: ${{ matrix.binary }}
+          FILE_PATTERN: ${{ matrix.file_pattern }}
+          HAS_GCM: ${{ matrix.has_gcm }}
+          LTO: ${{ matrix.lto }}
+          PROFILE_FORMAT: ${{ matrix.profile_format }}
+        run: |
+          set -euo pipefail
+          if test "$TARGET_PLATFORM" = win32
+          then
+            test -f /tmp/build/git/cmd/git.exe
+            test -f "/tmp/build/git/$MINGW_DIR/libexec/git-core/git-lfs.exe"
+            test -d "/tmp/build/git/$MINGW_DIR/share/git-core/templates"
+            test ! -e "/tmp/build/git/$MINGW_DIR/libexec/git-core/git-add.exe"
+            if test "$HAS_GCM" = true
             then
-              enabled=no
+              test -f "/tmp/build/git/$MINGW_DIR/bin/git-credential-manager.exe"
+            fi
+          else
+            test -x /tmp/build/git/libexec/git-core/git-lfs
+            test -d /tmp/build/git/share/git-core/templates
+            if test "$HAS_GCM" = true
+            then
+              test -x /tmp/build/git/libexec/git-core/git-credential-manager
+            else
+              test ! -e /tmp/build/git/libexec/git-core/git-credential-manager
             fi
           fi
+          test -f /tmp/build/git/etc/gitconfig
 
-          skip_concurrent=yes
-          if test -x config-repo/ci/config/skip-concurrent &&
-             ! config-repo/ci/config/skip-concurrent '${{ github.ref }}'
+          file "$GIT_BINARY" | tee /tmp/git-file-type
+          grep -E "$FILE_PATTERN" /tmp/git-file-type
+          strings "$GIT_BINARY" | grep -F "$SOURCE_SHA"
+          grep -F -- "-flto=$LTO" dugite-native/git/GIT-CFLAGS
+          if test "$PROFILE_FORMAT" = LLVM
           then
-            skip_concurrent=no
+            grep -F -- "-fprofile-instr-use=" dugite-native/git/GIT-CFLAGS
+          else
+            grep -F -- "-fprofile-use=" dugite-native/git/GIT-CFLAGS
           fi
-          echo "enabled=$enabled" >>$GITHUB_OUTPUT
-          echo "skip_concurrent=$skip_concurrent" >>$GITHUB_OUTPUT
-      - name: skip if the commit or tree was already tested
-        id: skip-if-redundant
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
-        if: steps.check-ref.outputs.enabled == 'yes'
+
+      # Launch the packaged Bash from a native process. Starting it from
+      # the SDK's Bash mixes two MSYS runtimes and can crash on Windows.
+      - name: Smoke-test the bundled Windows shell
+        if: matrix.target_platform == 'win32'
+        shell: pwsh
+        env:
+          MINGW_DIR: ${{ matrix.mingw_dir }}
+        run: |
+          $root = & "$env:GITHUB_WORKSPACE/windows-sdk/usr/bin/cygpath.exe" -w /tmp/build/git
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$root/cmd;$root/$env:MINGW_DIR/bin;$root/usr/bin;$env:SystemRoot/System32;$env:SystemRoot"
+          & "$root/usr/bin/bash.exe" -c 'test -n "$BASH_VERSION"'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$root/cmd/git.exe" -c 'alias.check-bash=!bash --version' check-bash
+          exit $LASTEXITCODE
+
+      - name: Smoke-test the native distribution
+        shell: bash
+        env:
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+          MINGW_DIR: ${{ matrix.mingw_dir }}
+          HAS_GCM: ${{ matrix.has_gcm }}
+        run: |
+          set -euo pipefail
+          smoke=/tmp/codex-git-smoke
+          mkdir -p "$smoke/home"
+
+          if test "$TARGET_PLATFORM" = win32
+          then
+            git_binary=/tmp/build/git/cmd/git.exe
+            # The SDK on the runner's PATH can mask missing DLLs.
+            git_env=(
+              "PATH=/tmp/build/git/cmd:/tmp/build/git/$MINGW_DIR/bin:/tmp/build/git/usr/bin:$(cygpath -S):$(cygpath -W)"
+            )
+            # Check that imap-send can load OpenSSL, too.
+            env "${git_env[@]}" "$git_binary" imap-send -h 2>&1 | grep -F 'git imap-send'
+          else
+            git_binary=/tmp/build/git/bin/git
+            git_env=(
+              GIT_CONFIG_SYSTEM=/tmp/build/git/etc/gitconfig
+              GIT_EXEC_PATH=/tmp/build/git/libexec/git-core
+              GIT_TEMPLATE_DIR=/tmp/build/git/share/git-core/templates
+            )
+            if test "$TARGET_PLATFORM" = ubuntu
+            then
+              git_env+=(
+                GIT_SSL_CAINFO=/tmp/build/git/ssl/cacert.pem
+                PREFIX=/tmp/build/git
+              )
+            fi
+          fi
+          git_env+=("HOME=$smoke/home" GIT_TERMINAL_PROMPT=0)
+
+          build_options="$(env "${git_env[@]}" "$git_binary" --version --build-options)"
+          printf '%s\n' "$build_options"
+          grep -F "built from commit: $SOURCE_SHA" <<<"$build_options"
+          grep -F 'zlib-ng: ' <<<"$build_options"
+          env "${git_env[@]}" "$git_binary" lfs version
+          if test "$HAS_GCM" = true
+          then
+            env "${git_env[@]}" "$git_binary" credential-manager --version
+          fi
+
+          grep -Fx 'SHA-1: SHA1_DC' <<<"$build_options"
+          case "$TARGET_PLATFORM" in
+          macOS) checksum=SHA1_APPLE_UNSAFE ;;
+          *) checksum=SHA1_BLK_UNSAFE ;;
+          esac
+          grep -Fx "non-collision-detecting-SHA-1: $checksum" <<<"$build_options"
+          (
+            cd dugite-native/git/t
+            ./unit-tests/bin/unit-tests -r hash
+            ./t0013-sha1dc.sh
+          )
+
+          env "${git_env[@]}" "$git_binary" init --quiet "$smoke/repo"
+          echo test >"$smoke/repo/file"
+          env "${git_env[@]}" "$git_binary" -C "$smoke/repo" add file
+          env "${git_env[@]}" "$git_binary" -C "$smoke/repo" \
+            -c user.name='Codex Git CI' \
+            -c user.email='codex-git-ci@openai.com' \
+            commit --quiet -m initial
+          test -z "$(env "${git_env[@]}" "$git_binary" -C "$smoke/repo" status --porcelain)"
+
+          # Check that the runner's stock Git can read a pack we write.
+          env "${git_env[@]}" "$git_binary" -C "$smoke/repo" repack -ad
+          git -C "$smoke/repo" fsck --strict
+
+      - name: Package with Dugite Native
+        shell: bash
+        working-directory: dugite-native
+        env:
+          ASSET_PLATFORM: ${{ matrix.asset_platform }}
+          TARGET_PLATFORM: ${{ matrix.target_platform }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Ship the exact sources and license of the statically linked library.
+          mkdir -p /tmp/build/git/share/doc/zlib-ng
+          cp "$OPENAI_ZLIB_NG"/doc/* /tmp/build/git/share/doc/zlib-ng/
+          script/package.sh
+
+          for extension in tar.gz lzma
+          do
+            matches=(
+              output/dugite-native-"$VERSION"-*-"$ASSET_PLATFORM"-"$TARGET_ARCH.$extension"
+            )
+            test "${#matches[@]}" -eq 1
+            test -f "${matches[0]}"
+
+            destination="output/git-$VERSION-$ASSET_PLATFORM-$TARGET_ARCH.$extension"
+            mv "${matches[0]}" "$destination"
+            mv "${matches[0]}.sha256" "$destination.sha256"
+          done
+
+          bash ../release-tooling/.github/workflows/git-release-manifest.sh \
+            record output "$ASSET_PLATFORM-$TARGET_ARCH"
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          github-token: ${{secrets.GITHUB_TOKEN}}
-          script: |
-            try {
-              // Figure out workflow ID, commit and tree
-              const { data: run } = await github.rest.actions.getWorkflowRun({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                run_id: context.runId,
-              });
-              const workflow_id = run.workflow_id;
-              const head_sha = run.head_sha;
-              const tree_id = run.head_commit.tree_id;
+          name: git-${{ needs.version.outputs.version }}-${{ matrix.asset_platform }}-${{ matrix.arch }}
+          path: dugite-native/output/git-*
+          if-no-files-found: error
+          retention-days: 7
 
-              // See whether there is a successful run for that commit or tree
-              const { data: runs } = await github.rest.actions.listWorkflowRuns({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                per_page: 500,
-                status: 'success',
-                workflow_id,
-              });
-              for (const run of runs.workflow_runs) {
-                if (head_sha === run.head_sha) {
-                  core.warning(`Successful run for the commit ${head_sha}: ${run.html_url}`);
-                  core.setOutput('enabled', ' but skip');
-                  break;
-                }
-                if (run.head_commit && tree_id === run.head_commit.tree_id) {
-                  core.warning(`Successful run for the tree ${tree_id}: ${run.html_url}`);
-                  core.setOutput('enabled', ' but skip');
-                  break;
-                }
-              }
-            } catch (e) {
-              core.warning(e);
-            }
-
-  windows-build:
-    name: win build
-    needs: ci-config
-    if: needs.ci-config.outputs.enabled == 'yes'
-    runs-on: windows-latest
-    concurrency:
-      group: windows-build-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - uses: git-for-windows/setup-git-for-windows-sdk@aed153d1258c311b680b81584a72a1a4807401f0 # v2
-    - name: Install GCC-compatible Rust target
-      shell: bash
-      run: |
-        # The hosted Windows runners ship a rustup-managed Rust whose
-        # default toolchain targets the MSVC ABI. That produces a
-        # `gitcore.lib` which the MinGW GCC used by the rest of the
-        # build cannot link. Install the precompiled `std` for a
-        # GCC-compatible target triple matching the MSYS2 subsystem;
-        # the Makefile selects the same triple via $(MSYSTEM) and
-        # passes it to `cargo build --target`.
-        case "$MSYSTEM" in
-        CLANGARM64) target=aarch64-pc-windows-gnullvm ;;
-        CLANG64)    target=x86_64-pc-windows-gnullvm  ;;
-        CLANG32)    target=i686-pc-windows-gnullvm    ;;
-        UCRT64)     target=x86_64-pc-windows-gnu      ;;
-        MINGW64)    target=x86_64-pc-windows-gnu      ;;
-        MINGW32)    target=i686-pc-windows-gnu        ;;
-        *) echo "::error::Unsupported MSYSTEM: $MSYSTEM"; exit 1 ;;
-        esac &&
-        rustup target add "$target" &&
-
-        # Ensure that cargo.exe is found even with the minimal SDK's restricted PATH
-        CARGO="$(type -p cargo.exe)" &&
-        echo "export PATH=\$PATH:${CARGO%/cargo.exe}" >>/etc/profile
-    - name: build
-      shell: bash
-      env:
-        HOME: ${{runner.workspace}}
-        NO_PERL: 1
-      run: . /etc/profile && ci/make-test-artifacts.sh artifacts
-    - name: zip up tracked files
-      run: git archive -o artifacts/tracked.tar.gz HEAD
-    - name: upload tracked files and build artifacts
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-      with:
-        name: windows-artifacts
-        path: artifacts
-  windows-test:
-    name: win test
-    runs-on: windows-latest
-    needs: [ci-config, windows-build]
-    strategy:
-      fail-fast: false
-      matrix:
-        nr: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-    concurrency:
-      group: windows-test-${{ matrix.nr }}-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    steps:
-    - name: download tracked files and build artifacts
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-      with:
-        name: windows-artifacts
-        path: ${{github.workspace}}
-    - name: extract tracked files and build artifacts
-      shell: bash
-      run: tar xf artifacts.tar.gz && tar xf tracked.tar.gz
-    - uses: git-for-windows/setup-git-for-windows-sdk@aed153d1258c311b680b81584a72a1a4807401f0 # v2
-    - name: test
-      shell: bash
-      run: . /etc/profile && ci/run-test-slice.sh $((${{matrix.nr}} + 1)) 10
-    - name: print test failures
-      if: failure() && env.FAILED_TEST_ARTIFACTS != ''
-      shell: bash
-      run: ci/print-test-failures.sh
-    - name: Upload failed tests' directories
-      if: failure() && env.FAILED_TEST_ARTIFACTS != ''
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-      with:
-        name: failed-tests-windows-${{ matrix.nr }}
-        path: ${{env.FAILED_TEST_ARTIFACTS}}
-  vs-build:
-    name: win+VS build
-    needs: ci-config
-    if: github.event.repository.owner.login == 'git-for-windows' && needs.ci-config.outputs.enabled == 'yes'
-    env:
-      NO_PERL: 1
-      GIT_CONFIG_PARAMETERS: "'user.name=CI' 'user.email=ci@git'"
-    runs-on: windows-latest
-    concurrency:
-      group: vs-build-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - uses: git-for-windows/setup-git-for-windows-sdk@aed153d1258c311b680b81584a72a1a4807401f0 # v2
-    - name: initialize vcpkg
-      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      with:
-        repository: 'microsoft/vcpkg'
-        path: 'compat/vcbuild/vcpkg'
-    - name: download vcpkg artifacts
-      uses: git-for-windows/get-azure-pipelines-artifact@2e424b98e1251b725d6064c5f1a9f854a33e5b88 # v0
-      with:
-        repository: git/git
-        definitionId: 9
-    - name: add msbuild to PATH
-      uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
-    - name: copy dlls to root
-      shell: cmd
-      run: compat\vcbuild\vcpkg_copy_dlls.bat release
-    - name: generate Visual Studio solution
-      shell: bash
-      run: |
-        cmake `pwd`/contrib/buildsystems/ -DCMAKE_PREFIX_PATH=`pwd`/compat/vcbuild/vcpkg/installed/x64-windows \
-        -DNO_GETTEXT=YesPlease -DPERL_TESTS=OFF -DPYTHON_TESTS=OFF \
-        -DCURL_NO_CURL_CMAKE=ON -DCMAKE_GENERATOR_PLATFORM=x64
-    - name: MSBuild
-      run: |
-        $sln = if (Test-Path git.slnx) { 'git.slnx' } else { 'git.sln' }
-        msbuild $sln -property:Configuration=Release -property:Platform=x64 -maxCpuCount:4
-    - name: bundle artifact tar
-      shell: bash
-      env:
-        MSVC: 1
-        VCPKG_ROOT: ${{github.workspace}}\compat\vcbuild\vcpkg
-      run: |
-        mkdir -p artifacts &&
-        eval "$(make -n artifacts-tar INCLUDE_DLLS_IN_ARTIFACTS=YesPlease ARTIFACTS_DIRECTORY=artifacts NO_GETTEXT=YesPlease 2>&1 | grep ^tar)"
-    - name: zip up tracked files
-      run: git archive -o artifacts/tracked.tar.gz HEAD
-    - name: upload tracked files and build artifacts
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-      with:
-        name: vs-artifacts
-        path: artifacts
-  vs-test:
-    name: win+VS test
-    runs-on: windows-latest
-    needs: [ci-config, vs-build]
-    strategy:
-      fail-fast: false
-      matrix:
-        nr: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-    concurrency:
-      group: vs-test-${{ matrix.nr }}-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    steps:
-    - uses: git-for-windows/setup-git-for-windows-sdk@aed153d1258c311b680b81584a72a1a4807401f0 # v2
-    - name: download tracked files and build artifacts
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-      with:
-        name: vs-artifacts
-        path: ${{github.workspace}}
-    - name: extract tracked files and build artifacts
-      shell: bash
-      run: tar xf artifacts.tar.gz && tar xf tracked.tar.gz
-    - name: test
-      shell: bash
-      env:
-        NO_SVN_TESTS: 1
-      run: . /etc/profile && ci/run-test-slice.sh $((${{matrix.nr}} + 1)) 10
-    - name: print test failures
-      if: failure() && env.FAILED_TEST_ARTIFACTS != ''
-      shell: bash
-      run: ci/print-test-failures.sh
-    - name: Upload failed tests' directories
-      if: failure() && env.FAILED_TEST_ARTIFACTS != ''
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-      with:
-        name: failed-tests-windows-vs-${{ matrix.nr }}
-        path: ${{env.FAILED_TEST_ARTIFACTS}}
-
-  windows-meson-build:
-    name: win+Meson build
-    needs: ci-config
-    if: needs.ci-config.outputs.enabled == 'yes'
-    runs-on: windows-latest
-    concurrency:
-      group: windows-meson-build-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-    - name: Set up dependencies
-      shell: pwsh
-      run: pip install meson ninja
-    - name: Setup
-      shell: pwsh
-      run: meson setup build --vsenv -Dbuildtype=release -Dperl=disabled -Dcredential_helpers=wincred
-    - name: Compile
-      shell: pwsh
-      run: meson compile -C build
-    - name: Upload build artifacts
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-      with:
-        name: windows-meson-artifacts
-        path: build
-  windows-meson-test:
-    name: win+Meson test
-    runs-on: windows-latest
-    needs: [ci-config, windows-meson-build]
-    strategy:
-      fail-fast: false
-      matrix:
-        nr: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-    concurrency:
-      group: windows-meson-test-${{ matrix.nr }}-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-    - name: Set up dependencies
-      shell: pwsh
-      run: pip install meson ninja
-    - name: Download build artifacts
-      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
-      with:
-        name: windows-meson-artifacts
-        path: build
-    - name: Test
-      shell: bash
-      run: ci/run-test-slice-meson.sh build $((${{matrix.nr}} + 1)) 10
-    - name: print test failures
-      if: failure() && env.FAILED_TEST_ARTIFACTS != ''
-      shell: bash
-      run: ci/print-test-failures.sh
-    - name: Upload failed tests' directories
-      if: failure() && env.FAILED_TEST_ARTIFACTS != ''
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-      with:
-        name: failed-tests-windows-meson-${{ matrix.nr }}
-        path: ${{env.FAILED_TEST_ARTIFACTS}}
-
-  regular:
-    name: ${{matrix.vector.jobname}} (${{matrix.vector.pool}})
-    needs: ci-config
-    if: needs.ci-config.outputs.enabled == 'yes'
-    concurrency:
-      group: ${{ matrix.vector.jobname }}-${{ matrix.vector.pool }}-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        vector:
-          - jobname: osx-clang
-            cc: clang
-            pool: macos-15
-          - jobname: osx-reftable
-            cc: clang
-            pool: macos-15
-          - jobname: osx-gcc
-            cc: gcc-13
-            pool: macos-15
-          - jobname: osx-meson
-            cc: clang
-            pool: macos-15
-    env:
-      CC: ${{matrix.vector.cc}}
-      CC_PACKAGE: ${{matrix.vector.cc_package}}
-      jobname: ${{matrix.vector.jobname}}
-      CI_JOB_IMAGE: ${{matrix.vector.pool}}
-      TEST_OUTPUT_DIRECTORY: ${{github.workspace}}/t
-    runs-on: ${{matrix.vector.pool}}
-    steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - run: ci/install-dependencies.sh
-    - run: ci/run-build-and-tests.sh
-    - name: print test failures
-      if: failure() && env.FAILED_TEST_ARTIFACTS != ''
-      run: ci/print-test-failures.sh
-    - name: Upload failed tests' directories
-      if: failure() && env.FAILED_TEST_ARTIFACTS != ''
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-      with:
-        name: failed-tests-${{matrix.vector.jobname}}
-        path: ${{env.FAILED_TEST_ARTIFACTS}}
-  fuzz-smoke-test:
-    name: fuzz smoke test
-    needs: ci-config
-    if: needs.ci-config.outputs.enabled == 'yes'
-    env:
-      CC: clang
-      CI_JOB_IMAGE: ubuntu-latest
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - run: ci/install-dependencies.sh
-    - run: ci/run-build-and-minimal-fuzzers.sh
-  dockerized:
-    name: ${{matrix.vector.jobname}} (${{matrix.vector.image}})
-    needs: ci-config
-    if: needs.ci-config.outputs.enabled == 'yes'
-    concurrency:
-      group: dockerized-${{ matrix.vector.jobname }}-${{ matrix.vector.image }}-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        vector:
-        - jobname: linux-sha256
-          image: ubuntu:rolling
-          cc: clang
-        - jobname: linux-reftable
-          image: ubuntu:rolling
-          cc: clang
-        - jobname: linux-TEST-vars
-          image: ubuntu:20.04
-          cc: gcc
-          cc_package: gcc-8
-        - jobname: linux-breaking-changes
-          cc: gcc
-          image: ubuntu:rolling
-        - jobname: fedora-breaking-changes-meson
-          image: fedora:latest
-        - jobname: linux-leaks
-          image: ubuntu:rolling
-          cc: gcc
-        - jobname: linux-reftable-leaks
-          image: ubuntu:rolling
-          cc: gcc
-        - jobname: linux-asan-ubsan
-          image: ubuntu:rolling
-          cc: clang
-        - jobname: linux-meson
-          image: ubuntu:rolling
-          cc: gcc
-        - jobname: linux-musl-meson
-          image: alpine:latest
-        # Supported until 2025-04-02.
-        - jobname: linux32
-          image: i386/ubuntu:20.04
-        # A RHEL 8 compatible distro.  Supported until 2029-05-31.
-        - jobname: almalinux-8
-          image: almalinux:8
-        # Supported until 2028-06-30.
-        - jobname: debian-12
-          image: debian:12
-    env:
-      jobname: ${{matrix.vector.jobname}}
-      CC: ${{matrix.vector.cc}}
-      CI_JOB_IMAGE: ${{matrix.vector.image}}
-      CUSTOM_PATH: /custom
-    runs-on: >-
-      ${{ matrix.vector.jobname == 'linux32'
-          && 'ubuntu-24.04' || 'ubuntu-latest' }}
-    container:
-      image: ${{ matrix.vector.image }}
-      options: ${{ github.repository_visibility == 'private' && '--pids-limit 16384 --ulimit nproc=16384:16384 --ulimit nofile=32768:32768' || '' }}
-    steps:
-    - name: prepare libc6 for actions
-      if: matrix.vector.jobname == 'linux32'
-      run: apt -q update && apt -q -y install libc6-amd64 lib64stdc++6
-    - name: install git in container
-      run: |
-        if command -v git
-        then
-          : # nothing to do
-        elif command -v apk
-        then
-          apk add --update git
-        elif command -v dnf
-        then
-          dnf -yq update && dnf -yq install git
-        else
-          apt-get -q update && apt-get -q -y install git
-        fi
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - run: ci/install-dependencies.sh
-    - run: useradd builder --create-home
-    - run: chown -R builder .
-    - run: chmod a+w $GITHUB_ENV && sudo --preserve-env --set-home --user=builder ci/run-build-and-tests.sh
-    - name: print test failures
-      if: failure() && env.FAILED_TEST_ARTIFACTS != ''
-      run: sudo --preserve-env --set-home --user=builder ci/print-test-failures.sh
-    - name: Upload failed tests' directories
-      if: failure() && env.FAILED_TEST_ARTIFACTS != ''
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-      with:
-        name: failed-tests-${{matrix.vector.jobname}}
-        path: ${{env.FAILED_TEST_ARTIFACTS}}
-  static-analysis:
-    needs: ci-config
-    if: needs.ci-config.outputs.enabled == 'yes'
-    env:
-      jobname: StaticAnalysis
-      CI_JOB_IMAGE: ubuntu-latest
-    runs-on: ubuntu-latest
-    concurrency:
-      group: static-analysis-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - run: ci/install-dependencies.sh
-    - run: ci/run-static-analysis.sh
-    - run: ci/check-directional-formatting.bash
-  rust-analysis:
-    needs: ci-config
-    if: needs.ci-config.outputs.enabled == 'yes'
-    env:
-      jobname: RustAnalysis
-      CI_JOB_IMAGE: ubuntu:rolling
-    runs-on: ubuntu-latest
-    container: ubuntu:rolling
-    concurrency:
-      group: rust-analysis-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - run: ci/install-dependencies.sh
-    - run: ci/run-rust-checks.sh
-  sparse:
-    needs: ci-config
-    if: needs.ci-config.outputs.enabled == 'yes'
-    env:
-      jobname: sparse
-      CI_JOB_IMAGE: ubuntu-22.04
-    runs-on: ubuntu-22.04
-    concurrency:
-      group: sparse-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - name: Install other dependencies
-      run: ci/install-dependencies.sh
-    - run: make sparse
-  documentation:
-    name: documentation
-    needs: ci-config
-    if: needs.ci-config.outputs.enabled == 'yes'
-    concurrency:
-      group: documentation-${{ github.ref }}
-      cancel-in-progress: ${{ needs.ci-config.outputs.skip_concurrent == 'yes' }}
-    env:
-      jobname: Documentation
-      CI_JOB_IMAGE: ubuntu-latest
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-    - run: ci/install-dependencies.sh
-    - run: ci/test-documentation.sh
+      # The arm64 SDK puts its target Git first on PATH, but action cleanup
+      # runs on the x64 host and therefore needs the runner's native Git.
+      - name: Restore native Git for action cleanup
+        if: always() && matrix.target_platform == 'win32'
+        shell: pwsh
+        run: |
+          "C:\Program Files\Git\cmd" |
+            Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
