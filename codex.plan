@@ -32,6 +32,7 @@
 	topic = refs/heads/zd/codex/ort-early-deletions
 	topic = refs/heads/zd/codex/ort-ordered-search
 	topic = refs/heads/sl/codex/zlib-ng
+	topic = refs/heads/dr/codex/stash-reuse-cache-tree
 
 [branch "tb/codex/automation"]
 	remote = .
@@ -242,3 +243,10 @@
 	source-tip = 8ae76826cb0464de2160711048d31a506322aa63
 	source-base = 62d307c7019bbdeb8c198a673d3de63a2f0641e4
 	merge = refs/heads/tb/codex/mingit-2561
+
+[branch "dr/codex/stash-reuse-cache-tree"]
+	remote = .
+	source-ref = refs/heads/dr/codex/stash-reuse-cache-tree
+	source-tip = 3982ff8cd7a19d5d466b4f6cd74ce0e235caddc8
+	source-base = b8242b093d9e941a34460d715e3ce616a34ac3fe
+	merge = refs/heads/master
