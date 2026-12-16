@@ -30,6 +30,7 @@
 	topic = refs/heads/sl/codex/posix-pack-performance
 	topic = refs/heads/tb/codex/mingit-2561
 	topic = refs/heads/zd/codex/ort-early-deletions
+	topic = refs/heads/zd/codex/ort-ordered-search
 
 [branch "tb/codex/automation"]
 	remote = .
@@ -226,3 +227,10 @@
 	source-tip = 9021649872911f2af4b9e9e87047ea115df4e0c4
 	source-base = 28ddb448996a952134ccce4b794b1b603e24eb52
 	merge = refs/heads/master
+
+[branch "zd/codex/ort-ordered-search"]
+	remote = .
+	source-ref = refs/heads/zd/codex/ort-ordered-search
+	source-tip = 8fc1741dddf41ed3539b50abc16f12910ca8deea
+	source-base = 9021649872911f2af4b9e9e87047ea115df4e0c4
+	merge = refs/heads/zd/codex/ort-early-deletions
