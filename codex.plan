@@ -31,6 +31,7 @@
 	topic = refs/heads/tb/codex/mingit-2561
 	topic = refs/heads/zd/codex/ort-early-deletions
 	topic = refs/heads/zd/codex/ort-ordered-search
+	topic = refs/heads/sl/codex/zlib-ng
 
 [branch "tb/codex/automation"]
 	remote = .
@@ -234,3 +235,10 @@
 	source-tip = 8fc1741dddf41ed3539b50abc16f12910ca8deea
 	source-base = 9021649872911f2af4b9e9e87047ea115df4e0c4
 	merge = refs/heads/zd/codex/ort-early-deletions
+
+[branch "sl/codex/zlib-ng"]
+	remote = .
+	source-ref = refs/heads/sl/codex/zlib-ng
+	source-tip = 8ae76826cb0464de2160711048d31a506322aa63
+	source-base = 62d307c7019bbdeb8c198a673d3de63a2f0641e4
+	merge = refs/heads/tb/codex/mingit-2561
