@@ -45,6 +45,13 @@ struct merge_result {
 	unsigned _properly_initialized;
 };
 
+/* Forked readers share a bounded queue on supported platforms. */
+#define MERGE_MAX_RENAME_WORKERS 16
+#if (defined(__linux__) || defined(__APPLE__)) && defined(__LP64__) && \
+	defined(__GNUC__) && defined(MAP_ANONYMOUS) && !defined(NO_MMAP)
+#define HAVE_MERGE_RENAME_WORKERS 1
+#endif
+
 struct merge_options_internal;
 struct merge_options {
 	struct repository *repo;
@@ -64,6 +71,9 @@ struct merge_options {
 	int rename_limit;
 	int rename_score;
 	int show_rename_progress;
+	/* Independent process limits for merge-tree. Zero disables each stage. */
+	int deletion_scan_workers;
+	int rename_search_workers;
 
 	/* xdiff-related options (patience, ignore whitespace, ours/theirs) */
 	long xdl_opts;

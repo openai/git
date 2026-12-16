@@ -58,8 +58,8 @@ static struct oidtree *odb_source_loose_cache(struct odb_source_loose *loose,
 	return loose->cache;
 }
 
-static int quick_has_loose(struct odb_source_loose *loose,
-			   const struct object_id *oid)
+int odb_source_loose_cached(struct odb_source_loose *loose,
+			    const struct object_id *oid)
 {
 	return !!oidtree_contains(odb_source_loose_cache(loose, oid), oid);
 }
@@ -93,7 +93,7 @@ static int read_object_info_from_path(struct odb_source_loose *loose,
 		struct stat st;
 
 		if ((!oi || (!oi->disk_sizep && !oi->mtimep)) && (flags & OBJECT_INFO_QUICK)) {
-			ret = quick_has_loose(loose, oid) ? 0 : ODB_READ_NOT_FOUND;
+			ret = odb_source_loose_cached(loose, oid) ? 0 : ODB_READ_NOT_FOUND;
 			goto out;
 		}
 
