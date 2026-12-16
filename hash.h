@@ -24,8 +24,27 @@
 #  include <CommonCrypto/CommonDigest.h>
 #  define platform_SHA_CTX_unsafe CC_SHA1_CTX
 #  define platform_SHA1_Init_unsafe CC_SHA1_Init
-#  define platform_SHA1_Update_unsafe CC_SHA1_Update
+#  define platform_SHA1_Update_unsafe git_CC_SHA1_Update
 #  define platform_SHA1_Final_unsafe CC_SHA1_Final
+
+/*
+ * CommonCrypto takes a 32-bit length. The primary SHA-1 chunking
+ * wrapper does not cover updates to the separate checksum context.
+ */
+static inline void git_CC_SHA1_Update(CC_SHA1_CTX *ctx, const void *data,
+				     size_t len)
+{
+	const unsigned char *p = data;
+	const size_t max_chunk = 1U << 30;
+
+	while (len) {
+		size_t n = len > max_chunk ? max_chunk : len;
+
+		CC_SHA1_Update(ctx, p, (CC_LONG)n);
+		p += n;
+		len -= n;
+	}
+}
 #elif defined(SHA1_OPENSSL_UNSAFE)
 #  define SHA1_UNSAFE_BACKEND "SHA1_OPENSSL_UNSAFE"
 #  include <openssl/sha.h>

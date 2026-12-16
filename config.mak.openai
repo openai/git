@@ -4,6 +4,15 @@
 # building. Keep release-only optimizations here instead of in the
 # upstream Makefile.
 
+# Keep SHA1DC for object names. Use a separate implementation for
+# checksums where Git can omit collision detection.
+ifneq ($(filter Linux MINGW,$(uname_S)),)
+BLK_SHA1_UNSAFE = YesPlease
+endif
+ifeq ($(uname_S),Darwin)
+APPLE_COMMON_CRYPTO_SHA1_UNSAFE = YesPlease
+endif
+
 OPENAI_PROFILE_DIR := $(CURDIR)
 OPENAI_PROFILE_RAW := $(OPENAI_PROFILE_DIR)/default_%m_%p.profraw
 OPENAI_PROFILE_DATA := $(OPENAI_PROFILE_DIR)/default.profdata
