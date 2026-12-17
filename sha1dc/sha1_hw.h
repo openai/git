@@ -61,6 +61,9 @@ static inline int sha1_hw_supported(void)
 	return ret;
 }
 
+#endif
+
+#if defined(SHA1DC_HW) || defined(SHA1DC_CHECK_UBC)
 struct ubc_planes {
 	uint32_t b1, b4, b6, b29;
 };
@@ -200,7 +203,9 @@ static inline uint32_t ubc_finish(const uint32_t *w, uint32_t candidates)
 #undef NE
 	return result;
 }
+#endif
 
+#ifdef SHA1DC_HW
 #ifdef SHA1DC_X86
 SHA1_SIMD_TARGET __attribute__((always_inline))
 static inline uint32_t sha1_hw_compress(uint32_t ihv[5], const unsigned char *block,
