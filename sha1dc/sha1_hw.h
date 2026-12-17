@@ -69,7 +69,13 @@ struct ubc_planes {
 };
 
 #ifdef SHA1DC_X86
-static inline struct ubc_planes ubc_join(struct ubc_planes lo, struct ubc_planes hi)
+#if defined(SHA1DC_HW) && defined(__OPTIMIZE__)
+#define UBC_INLINE __attribute__((always_inline)) static inline
+#else
+#define UBC_INLINE static inline
+#endif
+
+UBC_INLINE struct ubc_planes ubc_join(struct ubc_planes lo, struct ubc_planes hi)
 {
 	struct ubc_planes result = {
 		lo.b1 | hi.b1 << 16, lo.b4 | hi.b4 << 16,
@@ -79,7 +85,7 @@ static inline struct ubc_planes ubc_join(struct ubc_planes lo, struct ubc_planes
 }
 
 __attribute__((target("ssse3")))
-static inline struct ubc_planes ubc_shani(__m128i x, __m128i y, __m128i z, __m128i w)
+UBC_INLINE struct ubc_planes ubc_shani(__m128i x, __m128i y, __m128i z, __m128i w)
 {
 	__m128i sel = _mm_setr_epi8(12, 8, 4, 0, 15, 11, 7, 3, 0, 0, 0, 0, 0, 0, 0, 0);
 	__m128i a = _mm_unpacklo_epi32(_mm_shuffle_epi8(x, sel), _mm_shuffle_epi8(y, sel));
@@ -93,6 +99,8 @@ static inline struct ubc_planes ubc_shani(__m128i x, __m128i y, __m128i z, __m12
 	};
 	return result;
 }
+
+#undef UBC_INLINE
 #else
 static inline uint8x16_t ubc_neon_half(const uint32x4_t m[4])
 {
