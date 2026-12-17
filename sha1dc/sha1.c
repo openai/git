@@ -1773,31 +1773,55 @@ static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 }
 
 #ifdef SHA1DC_HW
-__attribute__((noinline))
-static void sha1_check_candidates(SHA1_CTX *ctx, uint32_t snap[3][4], uint32_t mask)
+/* A read-only x86-64 verifier lets callers keep the state in registers. */
+#ifdef SHA1DC_X86_64
+#define SHA1_MATCH SHA1_SIMD_TARGET __attribute__((noinline)) static
+#define SHA1_CHECK SHA1_SIMD_TARGET __attribute__((always_inline)) static inline
+#else
+#define SHA1_MATCH __attribute__((always_inline)) static inline
+#define SHA1_CHECK __attribute__((noinline)) static
+#endif
+
+SHA1_MATCH int sha1_matches(const SHA1_CTX *ctx, const struct sha1_block_state *s,
+			    uint32_t mask)
 {
 	do {
 		const dv_info_t *dv = &sha1_dvs[__builtin_ctz(mask)];
-		if (sha1_hw_recompress(ctx, dv, snap)) {
-			sha1_order_schedule(ctx->m1);
-			sha1_collision(ctx);
-			return;
-		}
+		if (sha1_hw_recompress(ctx, dv, s))
+			return 1;
 		mask &= mask - 1;
 	} while (mask);
+	return 0;
 }
+
+SHA1_CHECK void sha1_check_candidates(SHA1_CTX *ctx, struct sha1_block_state *s,
+				      uint32_t mask)
+{
+	if (sha1_matches(ctx, s, mask)) {
+		sha1_store_ihv(ctx, s);
+		sha1_order_schedule(ctx->m1);
+		sha1_collision(ctx);
+		sha1_load_ihv(ctx, s);
+	}
+}
+
+#undef SHA1_MATCH
+#undef SHA1_CHECK
 
 SHA1_SIMD_TARGET __attribute__((always_inline))
 static inline void sha1_accel_blocks(SHA1_CTX *ctx, const unsigned char *block, size_t count)
 {
-	do {
-		uint32_t snap[3][4], mask;
+	struct sha1_block_state s;
 
-		mask = sha1_hw_compress(ctx->ihv, block, ctx->m1, snap);
+	sha1_load_ihv(ctx, &s);
+	do {
+		uint32_t mask = sha1_hw_compress(ctx, block, &s);
+
 		if (__builtin_expect(!!mask, 0))
-			sha1_check_candidates(ctx, snap, mask);
+			sha1_check_candidates(ctx, &s, mask);
 		block += 64;
 	} while (--count);
+	sha1_store_ihv(ctx, &s);
 }
 
 SHA1_SIMD_TARGET

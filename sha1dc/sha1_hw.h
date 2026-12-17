@@ -22,6 +22,9 @@
 #include "sha1_simd.h"
 #ifdef SHA1_HW_X86
 #define SHA1DC_X86
+#ifdef __x86_64__
+#define SHA1DC_X86_64
+#endif
 #define SHA1DC_HW
 #elif defined(SHA1_HW_ARM64)
 #define SHA1DC_HW
@@ -214,13 +217,52 @@ static inline uint32_t ubc_finish(const uint32_t *w, uint32_t candidates)
 #endif
 
 #ifdef SHA1DC_HW
-#ifdef SHA1DC_X86
+struct sha1_block_state {
+	uint32_t snap[3][4];
+#ifdef SHA1DC_X86_64
+	__m128i abcd, e;
+#endif
+};
+
+#ifdef SHA1DC_X86_64
 SHA1_SIMD_TARGET __attribute__((always_inline))
-static inline uint32_t sha1_hw_compress(uint32_t ihv[5], const unsigned char *block,
-					uint32_t W[80], uint32_t snap[3][4])
+static inline void sha1_load_ihv(const SHA1_CTX *ctx, struct sha1_block_state *s)
 {
-	__m128i start = sha1_load_abcd(ihv);
-	__m128i e = sha1_load_e(ihv);
+	s->abcd = sha1_load_abcd(ctx->ihv);
+	s->e = sha1_load_e(ctx->ihv);
+}
+
+SHA1_SIMD_TARGET __attribute__((always_inline))
+static inline void sha1_store_ihv(SHA1_CTX *ctx, const struct sha1_block_state *s)
+{
+	sha1_store_abcd(ctx->ihv, s->abcd);
+	sha1_store_e(ctx->ihv, s->e);
+}
+#else
+#define sha1_load_ihv(ctx, s) ((void)(ctx), (void)(s))
+#define sha1_store_ihv(ctx, s) ((void)(ctx), (void)(s))
+#endif
+
+#ifdef SHA1DC_X86
+#ifdef SHA1DC_X86_64
+#define SHA1DC_ABCD(ctx, s) ((s)->abcd)
+#define SHA1DC_E(ctx, s) ((s)->e)
+#define SHA1DC_SET_ABCD(ctx, s, v) ((s)->abcd = (v))
+#define SHA1DC_SET_E(ctx, s, v) ((s)->e = (v))
+#else
+#define SHA1DC_ABCD(ctx, s) sha1_load_abcd((ctx)->ihv)
+#define SHA1DC_E(ctx, s) sha1_load_e((ctx)->ihv)
+#define SHA1DC_SET_ABCD(ctx, s, v) sha1_store_abcd((ctx)->ihv, (v))
+#define SHA1DC_SET_E(ctx, s, v) sha1_store_e((ctx)->ihv, (v))
+#endif
+
+SHA1_SIMD_TARGET __attribute__((always_inline))
+static inline uint32_t sha1_hw_compress(SHA1_CTX *ctx, const unsigned char *block,
+					struct sha1_block_state *s)
+{
+	uint32_t *W = ctx->m1;
+	__m128i start = SHA1DC_ABCD(ctx, s);
+	__m128i e = SHA1DC_E(ctx, s);
 	__m128i abcd = start, prev = start, m[8];
 	uint32_t mask = 0;
 	unsigned i;
@@ -229,7 +271,7 @@ static inline uint32_t sha1_hw_compress(uint32_t ihv[5], const unsigned char *bl
 	for (i = 0; i < 20; i++) {
 		__m128i w, input;
 		if (i >= 14 && i < 17)
-			_mm_storeu_si128((__m128i_u *)snap[i - 14], abcd);
+			_mm_storeu_si128((__m128i_u *)s->snap[i - 14], abcd);
 		if (i < 4) {
 			w = sha1_load4(block + 16 * i);
 		} else if (i < 8) {
@@ -249,18 +291,21 @@ static inline uint32_t sha1_hw_compress(uint32_t ihv[5], const unsigned char *bl
 		prev = abcd;
 		abcd = sha1_rounds4(abcd, input, 4 * i);
 	}
-	abcd = _mm_add_epi32(start, abcd);
-	sha1_store_abcd(ihv, abcd);
-	e = _mm_sha1nexte_epu32(prev, e);
-	sha1_store_e(ihv, e);
+	SHA1DC_SET_ABCD(ctx, s, _mm_add_epi32(start, abcd));
+	SHA1DC_SET_E(ctx, s, _mm_sha1nexte_epu32(prev, e));
+#ifdef SHA1DC_X86_64
+	if (__builtin_expect(!mask, 1))
+		return 0;
+#endif
 	return ubc_finish(W, mask);
 }
 
 #else
 SHA1_SIMD_TARGET __attribute__((always_inline))
-static inline uint32_t sha1_hw_compress(uint32_t ihv[5], const unsigned char *block,
-					uint32_t W[80], uint32_t snap[3][4])
+static inline uint32_t sha1_hw_compress(SHA1_CTX *ctx, const unsigned char *block,
+					struct sha1_block_state *s)
 {
+	uint32_t *W = ctx->m1, *ihv = ctx->ihv;
 	uint32x4_t start = vld1q_u32(ihv);
 	uint32x4_t abcd = start, m[4];
 	uint8x16_t halves[2];
@@ -272,7 +317,7 @@ static inline uint32_t sha1_hw_compress(uint32_t ihv[5], const unsigned char *bl
 		uint32x4_t w;
 		uint32_t next_e = vsha1h_u32(vgetq_lane_u32(abcd, 0));
 		if (i >= 14 && i < 17)
-			vst1q_u32(snap[i - 14], abcd);
+			vst1q_u32(s->snap[i - 14], abcd);
 		if (i < 4) {
 			w = sha1_load4(block + 16 * i);
 		} else {
@@ -315,7 +360,7 @@ static inline void sha1_order_schedule(uint32_t W[80])
  * contribution and applying the partner's instead.
  */
 static inline unsigned sha1_partner_state(const SHA1_CTX *ctx, const dv_info_t *dv,
-					  uint32_t snap[3][4], uint32_t at[5])
+					  const struct sha1_block_state *state, uint32_t at[5])
 {
 #ifdef SHA1DC_X86
 	enum { D, C, B, A };
@@ -323,7 +368,7 @@ static inline unsigned sha1_partner_state(const SHA1_CTX *ctx, const dv_info_t *
 	enum { A, B, C, D };
 #endif
 	const uint32_t *w = ctx->m1, *dm = dv->dm;
-	const uint32_t *s = snap[dv->testt == 58 ? 1 : 2];
+	const uint32_t *s = state->snap[dv->testt == 58 ? 1 : 2];
 
 	at[A] = s[A];
 	at[B] = s[B];
@@ -331,25 +376,25 @@ static inline unsigned sha1_partner_state(const SHA1_CTX *ctx, const dv_info_t *
 	at[D] = s[D];
 
 	if (dv->testt == 58) {
-		at[4] = rotate_right(snap[0][A], 2);
+		at[4] = rotate_right(state->snap[0][A], 2);
 		at[B] += (SHA1DC_W(w, 58) ^ dm[58]) - SHA1DC_W(w, 58);
-		at[A] += rotate_left(at[B], 5) - rotate_left(snap[1][B], 5)
+		at[A] += rotate_left(at[B], 5) - rotate_left(state->snap[1][B], 5)
 			+ (SHA1DC_W(w, 59) ^ dm[59]) - SHA1DC_W(w, 59);
 		return 60;
 	}
 
-	at[4] = rotate_right(snap[1][A], 2) + SHA1DC_W(w, 64) - (SHA1DC_W(w, 64) ^ dm[64]);
+	at[4] = rotate_right(state->snap[1][A], 2) + SHA1DC_W(w, 64) - (SHA1DC_W(w, 64) ^ dm[64]);
 	return 64;
 }
 
 #ifdef SHA1DC_X86
 SHA1_SIMD_TARGET
 static inline int sha1_hw_recompress(const SHA1_CTX *ctx, const dv_info_t *dv,
-				     uint32_t snap[3][4])
+				     const struct sha1_block_state *state)
 {
 	uint32_t at[5];
 	__m128i abcd, e, start, prev;
-	unsigned first = sha1_partner_state(ctx, dv, snap, at);
+	unsigned first = sha1_partner_state(ctx, dv, state, at);
 	unsigned t;
 
 	start = _mm_set_epi32(at[3], at[2], at[1], at[0]);
@@ -367,9 +412,8 @@ static inline int sha1_hw_recompress(const SHA1_CTX *ctx, const dv_info_t *dv,
 		    (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(abcd, 12)) != rotate_left(at[4], 2))
 			return 0;
 		if (t == 80) {
-			__m128i out = _mm_loadu_si128((const __m128i_u *)ctx->ihv);
-			abcd = _mm_sub_epi32(_mm_shuffle_epi32(out, 0x1b), abcd);
-			e = _mm_sub_epi32(_mm_set_epi32(ctx->ihv[4], 0, 0, 0),
+			abcd = _mm_sub_epi32(SHA1DC_ABCD(ctx, state), abcd);
+			e = _mm_sub_epi32(SHA1DC_E(ctx, state),
 					  _mm_sha1nexte_epu32(prev, _mm_setzero_si128()));
 		}
 		w = _mm_loadu_si128((const __m128i_u *)(ctx->m1 + 76 - i));
@@ -384,11 +428,11 @@ static inline int sha1_hw_recompress(const SHA1_CTX *ctx, const dv_info_t *dv,
 #else
 SHA1_SIMD_TARGET
 static inline int sha1_hw_recompress(const SHA1_CTX *ctx, const dv_info_t *dv,
-				     uint32_t snap[3][4])
+				     const struct sha1_block_state *state)
 {
 	uint32_t at[5], e;
 	uint32x4_t abcd, start;
-	unsigned first = sha1_partner_state(ctx, dv, snap, at);
+	unsigned first = sha1_partner_state(ctx, dv, state, at);
 	unsigned t;
 
 	start = abcd = vld1q_u32(at);
@@ -415,4 +459,8 @@ static inline int sha1_hw_recompress(const SHA1_CTX *ctx, const dv_info_t *dv,
 #endif
 #endif /* SHA1DC_HW */
 #undef SHA1DC_W
+#undef SHA1DC_SET_E
+#undef SHA1DC_SET_ABCD
+#undef SHA1DC_E
+#undef SHA1DC_ABCD
 #endif /* SHA1DC_HW_H */

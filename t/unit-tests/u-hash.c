@@ -110,10 +110,23 @@ void test_hash__sha1dc_blocks(void)
 #ifdef SHA1DC_HW
 SHA1_SIMD_TARGET
 static uint32_t compress_block(SHA1_CTX *ctx, const unsigned char *block,
-			       uint32_t snap[3][4])
+			       struct sha1_block_state *s)
 {
+	uint32_t mask;
+
 	SHA1DCInit(ctx);
-	return sha1_hw_compress(ctx->ihv, block, ctx->m1, snap);
+	sha1_load_ihv(ctx, s);
+	mask = sha1_hw_compress(ctx, block, s);
+	sha1_store_ihv(ctx, s);
+	return mask;
+}
+
+SHA1_SIMD_TARGET
+static int recompress_block(const SHA1_CTX *ctx, const dv_info_t *dv,
+			    struct sha1_block_state *s)
+{
+	sha1_load_ihv(ctx, s);
+	return sha1_hw_recompress(ctx, dv, s);
 }
 #endif
 
@@ -121,7 +134,8 @@ void test_hash__sha1dc_vectors(void)
 {
 #ifdef SHA1DC_HW
 	SHA1_CTX ctx, ref;
-	uint32_t words[16], snap[3][4], mask[DVMASKSIZE];
+	struct sha1_block_state state;
+	uint32_t words[16], mask[DVMASKSIZE];
 	unsigned char block[64];
 
 	if (!sha1_simd_probe())
@@ -142,17 +156,17 @@ void test_hash__sha1dc_vectors(void)
 		SHA1DCUpdate(&ctx, (const char *)block, sizeof(block));
 		cl_assert_equal_u(ctx.states[58][0], ~ref.states[58][0]);
 		cl_assert(!memcmp(ctx.ihv, ref.ihv, sizeof(ctx.ihv)));
-		cl_assert_equal_u(mask[0], compress_block(&ctx, block, snap));
+		cl_assert_equal_u(mask[0], compress_block(&ctx, block, &state));
 
 		for (unsigned j = 0; j < ARRAY_SIZE(words); j++)
 			words[j] = htonl(ref.m2[j]);
 		sha1_compression_states(ref.ihv2, words, ref.m1, ref.states);
 		cl_assert(!memcmp(ref.m1, ref.m2, sizeof(ref.m1)));
 		memcpy(ctx.ihv, ref.ihv2, sizeof(ctx.ihv));
-		cl_assert(sha1_hw_recompress(&ctx, &sha1_dvs[i], snap));
+		cl_assert(recompress_block(&ctx, &sha1_dvs[i], &state));
 		for (unsigned j = 0; j < 160; j++) {
 			ctx.ihv[j / 32] ^= (uint32_t)1 << (j % 32);
-			cl_assert(!sha1_hw_recompress(&ctx, &sha1_dvs[i], snap));
+			cl_assert(!recompress_block(&ctx, &sha1_dvs[i], &state));
 			ctx.ihv[j / 32] ^= (uint32_t)1 << (j % 32);
 		}
 
@@ -162,11 +176,43 @@ void test_hash__sha1dc_vectors(void)
 			SHA1DCInit(&ref);
 			sha1_compression_states(ref.ihv, words, ref.m1, ref.states);
 			ubc_check(ref.m1, mask);
-			cl_assert_equal_u(mask[0], compress_block(&ctx, block, snap));
+			cl_assert_equal_u(mask[0], compress_block(&ctx, block, &state));
 			cl_assert(!memcmp(ctx.ihv, ref.ihv, sizeof(ctx.ihv)));
 			block[j / 8] ^= 1u << (j % 8);
 		}
 	}
+#else
+	cl_skip();
+#endif
+}
+
+void test_hash__sha1dc_safe_hash(void)
+{
+#ifdef TEST_SHA1DC
+	/* Resume t/t0013/sha-mbles-1.bin at byte 576 and append a zero block. */
+	static const uint32_t prefix[] = {
+		0x72d42d69, 0xa661589d, 0x73fc2017, 0x3d1dce01, 0x4c7813bc
+	};
+	static const char blocks[128] =
+		"\x4d\x41\xfd\xd9\x5c\xf2\x45\x96\x64\xa2\xad\x03\x2d\x1d\xa6\x0a"
+		"\x73\x26\x40\x75\xd7\xf1\xe0\xd6\xc1\x40\x3a\xe7\xa0\xd8\x61\xdf"
+		"\x3f\xe5\x70\x71\x88\xdd\x5e\x07\xd1\x58\x9b\x9f\x8b\x66\x30\x55"
+		"\x3f\x8f\xc3\x52\xb3\xe0\xc2\x7d\xa8\x0b\xdd\xba\x4c\x64\x02\x0d";
+	SHA1_CTX ctx = { 0 }, reference;
+
+	SHA1DCInit(&ctx);
+	SHA1DCSetSafeHash(&ctx, 1);
+	ctx.total = 576;
+	memcpy(ctx.ihv, prefix, sizeof(prefix));
+	reference = ctx;
+	SHA1DCSetUseUBC(&reference, 0);
+
+	SHA1DCUpdate(&ctx, blocks, sizeof(blocks));
+	SHA1DCUpdate(&reference, blocks, sizeof(blocks));
+	cl_assert(reference.found_collision);
+	cl_assert(ctx.found_collision);
+	for (size_t i = 0; i < ARRAY_SIZE(ctx.ihv); i++)
+		cl_assert_equal_u(reference.ihv[i], ctx.ihv[i]);
 #else
 	cl_skip();
 #endif
