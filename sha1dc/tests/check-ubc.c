@@ -138,13 +138,8 @@ static struct ubc_planes gather(const uint32_t *w)
 
 int main(void)
 {
-	uint32_t w[80], ordered[80], reference;
+	uint32_t w[80], ordered[80], reference, mask;
 	struct ubc_planes planes;
-#ifdef SHA1DC_X86
-	const enum ubc_order order = UBC_REVERSE;
-#else
-	const enum ubc_order order = UBC_FORWARD;
-#endif
 
 	__CPROVER_havoc_object(&w);
 	for (unsigned i = 0; i < 80; i++) {
@@ -165,7 +160,12 @@ int main(void)
 		__CPROVER_assert(((planes.b29 >> i) & 1) == ((word >> 29) & 1), "bit 29");
 	}
 	ubc_check(w, &reference);
-	__CPROVER_assert(ubc_finish(ordered, ubc_candidates(planes), order) == reference,
+#ifdef SHA1DC_X86
+	mask = ubc_finish_reverse(ordered, ubc_candidates(planes));
+#else
+	mask = ubc_finish(ordered, ubc_candidates(planes), UBC_FORWARD);
+#endif
+	__CPROVER_assert(mask == reference,
 			 "hardware filter matches the portable SHA1DC mask");
 
 	planes = ubc_gather(w);

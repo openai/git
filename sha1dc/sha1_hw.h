@@ -201,6 +201,9 @@ static inline uint32_t ubc_candidates(struct ubc_planes v)
 #define SHA1DC_W(w, i) ((w)[(i)])
 #endif
 
+#if defined(__clang__) && defined(SHA1DC_X86) && defined(__OPTIMIZE__)
+__attribute__((always_inline))
+#endif
 static inline uint32_t ubc_finish(const uint32_t *w, uint32_t candidates, enum ubc_order order)
 {
 	uint32_t result = 0;
@@ -253,6 +256,12 @@ static inline uint32_t ubc_finish(const uint32_t *w, uint32_t candidates, enum u
 	return result;
 }
 
+#ifdef SHA1DC_X86
+static inline uint32_t ubc_finish_reverse(const uint32_t *w, uint32_t candidates)
+{
+	return ubc_finish(w, candidates, UBC_REVERSE);
+}
+#endif
 #endif
 
 #ifdef SHA1DC_HW
@@ -336,7 +345,7 @@ static inline uint32_t sha1_hw_compress(SHA1_CTX *ctx, const unsigned char *bloc
 	if (__builtin_expect(!mask, 1))
 		return 0;
 #endif
-	return ubc_finish(W, mask, UBC_REVERSE);
+	return ubc_finish_reverse(W, mask);
 }
 
 #else
