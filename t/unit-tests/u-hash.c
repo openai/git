@@ -115,8 +115,9 @@ void test_hash__sha1dc_vectors(void)
 	uint32_t words[16], snap[3][4], mask[DVMASKSIZE];
 	unsigned char block[64];
 
-	if (!sha1_hw_supported())
+	if (!sha1_simd_probe())
 		cl_skip();
+	cl_assert(sha1_hw_supported());
 
 	for (unsigned i = 0; i < ARRAY_SIZE(single_vector_seeds); i++) {
 		generate_block(block, single_vector_seeds[i]);
@@ -125,6 +126,13 @@ void test_hash__sha1dc_vectors(void)
 		SHA1DCUpdate(&ref, (const char *)block, sizeof(block));
 		ubc_check(ref.m1, mask);
 		cl_assert_equal_u(mask[0], (uint32_t)1 << i);
+
+		/* Only the portable compressor writes the round-58 checkpoint. */
+		SHA1DCInit(&ctx);
+		ctx.states[58][0] = ~ref.states[58][0];
+		SHA1DCUpdate(&ctx, (const char *)block, sizeof(block));
+		cl_assert_equal_u(ctx.states[58][0], ~ref.states[58][0]);
+		cl_assert(!memcmp(ctx.ihv, ref.ihv, sizeof(ctx.ihv)));
 		cl_assert_equal_u(mask[0], compress_block(&ctx, block, snap));
 
 		for (unsigned j = 0; j < ARRAY_SIZE(words); j++)
