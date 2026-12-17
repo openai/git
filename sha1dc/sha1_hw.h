@@ -310,6 +310,7 @@ static inline void sha1_order_schedule(uint32_t W[80])
  * With the partner's schedule each round is bijective. From the shared
  * state, run to step 80, subtract it from the required output to get
  * the only possible input, then run forward to the shared state again.
+ * Its E must equal A four rounds earlier rotated right by two.
  * Align 58 to 60 and 65 to 64 by undoing the original schedule's
  * contribution and applying the partner's instead.
  */
@@ -358,24 +359,27 @@ static inline int sha1_hw_recompress(const SHA1_CTX *ctx, const dv_info_t *dv,
 #pragma GCC unroll 21
 	for (t = 60; t < 144; t += 4) {
 		unsigned i = t % 80;
-		__m128i w = _mm_loadu_si128((const __m128i_u *)(ctx->m1 + 76 - i));
-		__m128i dm = _mm_loadu_si128((const __m128i_u *)(dv->dm + i));
-		w = _mm_xor_si128(w, _mm_shuffle_epi32(dm, 0x1b));
+		__m128i w, dm;
+
 		if (t < first || t >= first + 80)
 			continue;
+		if (t == first + 76 &&
+		    (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(abcd, 12)) != rotate_left(at[4], 2))
+			return 0;
 		if (t == 80) {
 			__m128i out = _mm_loadu_si128((const __m128i_u *)ctx->ihv);
 			abcd = _mm_sub_epi32(_mm_shuffle_epi32(out, 0x1b), abcd);
 			e = _mm_sub_epi32(_mm_set_epi32(ctx->ihv[4], 0, 0, 0),
 					  _mm_sha1nexte_epu32(prev, _mm_setzero_si128()));
 		}
+		w = _mm_loadu_si128((const __m128i_u *)(ctx->m1 + 76 - i));
+		dm = _mm_loadu_si128((const __m128i_u *)(dv->dm + i));
+		w = _mm_xor_si128(w, _mm_shuffle_epi32(dm, 0x1b));
 		w = t == first || t == 80 ? _mm_add_epi32(e, w) : _mm_sha1nexte_epu32(prev, w);
 		prev = abcd;
 		abcd = sha1_rounds4(abcd, w, i);
 	}
-	e = _mm_sha1nexte_epu32(prev, _mm_setzero_si128());
-	return (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(e, 12)) == at[4] &&
-		_mm_movemask_epi8(_mm_cmpeq_epi32(abcd, start)) == 0xffff;
+	return _mm_movemask_epi8(_mm_cmpeq_epi32(abcd, start)) == 0xffff;
 }
 #else
 SHA1_SIMD_TARGET
