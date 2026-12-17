@@ -2,6 +2,11 @@
 #include "hex.h"
 #include "strbuf.h"
 
+#if defined(platform_SHA_IS_SHA1DC) && !defined(DC_SHA1_EXTERNAL) && !defined(DC_SHA1_SUBMODULE)
+#define TEST_SHA1DC
+#include "sha1dc/ubc_check.h"
+#endif
+
 static void check_hash_data(const void *data, size_t data_length,
 			    const char *expected_hashes[])
 {
@@ -32,9 +37,18 @@ static void check_hash_data(const void *data, size_t data_length,
 		check_hash_data(literal, (sizeof(literal) - 1), expected_hashes); \
 	} while (0)
 
+#ifdef TEST_SHA1DC
+static const uint32_t single_vector_seeds[] = {
+	2733, 9960, 1134, 296, 351, 3504, 332, 6782,
+	101, 25241, 313, 18479, 433, 32739, 817, 101717,
+	111, 3404, 88, 6676, 566, 52, 99, 47428,
+	132, 456, 975, 47525, 27051, 720, 11653, 68881,
+};
+#endif
+
 void test_hash__sha1dc_blocks(void)
 {
-#if defined(platform_SHA_IS_SHA1DC) && !defined(DC_SHA1_EXTERNAL) && !defined(DC_SHA1_SUBMODULE)
+#ifdef TEST_SHA1DC
 	SHA1_CTX ctx, reference;
 	unsigned char data[64 + 15];
 	uint32_t seed = 1;
@@ -46,11 +60,14 @@ void test_hash__sha1dc_blocks(void)
 	for (unsigned i = 0; i < 256; i++) {
 		unsigned char *block = data + (i % 16);
 		size_t split = i < 16 ? 0 : i % 64;
-		int candidate = i % 5 == 0;
+		uint32_t mask[DVMASKSIZE];
+
+		if (i < ARRAY_SIZE(single_vector_seeds))
+			seed = single_vector_seeds[i];
 
 		for (unsigned j = 0; j < 64; j++) {
 			seed = seed * 1664525u + 1013904223u;
-			block[j] = candidate ? '9' : seed >> 24;
+			block[j] = seed >> 24;
 		}
 
 		SHA1DCUpdate(&reference, (const char *)block, 64);
@@ -58,7 +75,10 @@ void test_hash__sha1dc_blocks(void)
 		SHA1DCUpdate(&ctx, (const char *)block + split, 64 - split);
 		cl_assert(!memcmp(ctx.ihv, reference.ihv, sizeof(ctx.ihv)));
 		cl_assert(!memcmp(ctx.m1, reference.m1, sizeof(ctx.m1)));
-		if (candidate) {
+		ubc_check(reference.m1, mask);
+		if (i < ARRAY_SIZE(single_vector_seeds))
+			cl_assert(mask[0] == ((uint32_t)1 << i));
+		if (mask[0]) {
 			cl_assert(!memcmp(ctx.states[58], reference.states[58], sizeof(ctx.states[58])));
 			cl_assert(!memcmp(ctx.states[65], reference.states[65], sizeof(ctx.states[65])));
 		}

@@ -1725,35 +1725,66 @@ static void sha1_recompression_step(uint32_t step, uint32_t ihvin[5], uint32_t i
 #ifdef bit_SHA
 #define SHA1DC_HW
 
+#define SHA1DC_X86
+
+enum {
+	SHA1DC_SHA = 1,
+	SHA1DC_SHA_AVX512
+};
+
 static int sha1_hw_probe(void)
 {
-	unsigned a, b, c, d;
-	return __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSSE3) &&
-		__get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_SHA);
+	const unsigned simd = bit_SSE3 | bit_SSSE3;
+	const unsigned avx = bit_SSE4_1 | bit_SSE4_2 | bit_POPCNT |
+			     bit_XSAVE | bit_OSXSAVE | bit_AVX;
+	const unsigned wide = bit_AVX512F | bit_AVX512VL;
+	unsigned a, b, c, d, ecx, xcr0;
+
+	if (!__get_cpuid(1, &a, &b, &ecx, &d) || (ecx & simd) != simd ||
+	    !__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(b & bit_SHA))
+		return 0;
+	if ((ecx & avx) != avx || !(b & bit_AVX2))
+		return SHA1DC_SHA;
+	__asm__("xgetbv" : "=a"(xcr0), "=d"(d) : "c"(0));
+	if ((xcr0 & 0xe6) == 0xe6 && (b & wide) == wide &&
+	    (ecx & (bit_FMA | bit_F16C)) == (bit_FMA | bit_F16C))
+		return SHA1DC_SHA_AVX512;
+	return SHA1DC_SHA;
 }
 
-__attribute__((target("sha,ssse3")))
-static void sha1_hw_compress(uint32_t ihv[5], const unsigned char *block, uint32_t W[80])
+__attribute__((always_inline, target("sha,ssse3")))
+static inline void sha1_x86_compress(uint32_t ihv[5], const unsigned char *block,
+				     uint32_t W[80], uint32_t snap[4][4])
 {
 	const __m128i reverse = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7,
 					     8, 9, 10, 11, 12, 13, 14, 15);
 	__m128i start = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)ihv), 0x1b);
 	__m128i e = _mm_set_epi32(ihv[4], 0, 0, 0);
-	__m128i abcd = start, prev = start, m[4];
+	__m128i abcd = start, prev = start, m[8];
 	unsigned i;
 
 #pragma GCC unroll 20
 	for (i = 0; i < 20; i++) {
 		__m128i w, input;
+		if (i >= 14 && i < 18)
+			_mm_storeu_si128((__m128i *)snap[i - 14], abcd);
 		if (i < 4) {
 			w = _mm_loadu_si128((const __m128i *)(block + 16 * i));
 			w = _mm_shuffle_epi8(w, reverse);
+		} else if (i < 8) {
+			w = _mm_sha1msg1_epu32(m[i - 4], m[i - 3]);
+			w = _mm_xor_si128(w, m[i - 2]);
+			w = _mm_sha1msg2_epu32(w, m[i - 1]);
 		} else {
-			w = _mm_sha1msg1_epu32(m[i % 4], m[(i + 1) % 4]);
-			w = _mm_xor_si128(w, m[(i + 2) % 4]);
-			w = _mm_sha1msg2_epu32(w, m[(i + 3) % 4]);
+			typedef uint32_t words4 __attribute__((vector_size(16)));
+			words4 x;
+			__m128i t = _mm_alignr_epi8(m[(i + 6) % 8], m[(i + 7) % 8], 8);
+			w = _mm_xor_si128(m[i % 8], m[(i + 1) % 8]);
+			w = _mm_xor_si128(w, _mm_xor_si128(m[(i + 4) % 8], t));
+			x = (words4)w;
+			w = (__m128i)((x << 2) | (x >> 30));
 		}
-		m[i % 4] = w;
+		m[i % 8] = w;
 		_mm_storeu_si128((__m128i *)(W + 4 * i), _mm_shuffle_epi32(w, 0x1b));
 		input = i ? _mm_sha1nexte_epu32(prev, w) : _mm_add_epi32(e, w);
 		prev = abcd;
@@ -1772,6 +1803,19 @@ static void sha1_hw_compress(uint32_t ihv[5], const unsigned char *block, uint32
 	ihv[4] = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(e, 12));
 }
 
+__attribute__((target("sha,ssse3")))
+static void sha1_hw_compress(uint32_t ihv[5], const unsigned char *block,
+			      uint32_t W[80], uint32_t snap[4][4])
+{
+	sha1_x86_compress(ihv, block, W, snap);
+}
+
+__attribute__((target("sha,ssse3,avx512f,avx512vl")))
+static void sha1_avx512_compress(uint32_t ihv[5], const unsigned char *block,
+			          uint32_t W[80], uint32_t snap[4][4])
+{
+	sha1_x86_compress(ihv, block, W, snap);
+}
 #endif
 
 #elif defined(__AARCH64EL__) && defined(__ARM_NEON) && __has_include(<arm_neon.h>) && \
@@ -1812,7 +1856,8 @@ __attribute__((target("+crypto")))
 #elif !defined(__ARM_FEATURE_SHA2)
 __attribute__((target("+sha2")))
 #endif
-static void sha1_hw_compress(uint32_t ihv[5], const unsigned char *block, uint32_t W[80])
+static void sha1_hw_compress(uint32_t ihv[5], const unsigned char *block,
+			      uint32_t W[80], uint32_t snap[4][4])
 {
 	uint32x4_t start = vld1q_u32(ihv);
 	uint32x4_t abcd = start, m[4];
@@ -1823,6 +1868,8 @@ static void sha1_hw_compress(uint32_t ihv[5], const unsigned char *block, uint32
 	for (i = 0; i < 20; i++) {
 		uint32x4_t w;
 		uint32_t next_e = vsha1h_u32(vgetq_lane_u32(abcd, 0));
+		if (i >= 14 && i < 18)
+			vst1q_u32(snap[i - 14], abcd);
 		if (i < 4) {
 			uint8x16_t bytes = vld1q_u8(block + 16 * i);
 			w = vreinterpretq_u32_u8(vrev32q_u8(bytes));
@@ -1867,34 +1914,28 @@ static int sha1_hw_supported(void)
 }
 
 /*
- * Undo feed-forward and the last rounds to recover the verifier's states.
- * Re-reading a mutable mapping here could verify a different block.
+ * Each round shifts A into B, and rotates B right by two into C.
+ * Snapshots at rounds 56, 60, 64 and 68 give both states, with 58
+ * in the D,E,A,B,C order expected by SHA1DC's unrolled recompression.
  */
-static void sha1_candidate_states(SHA1_CTX *ctx)
+static void sha1_candidate_states(SHA1_CTX *ctx, uint32_t snap[4][4])
 {
-	uint32_t (*states)[5] = ctx->states;
-	const uint32_t *W = ctx->m1;
-	uint32_t a = ctx->ihv[0] - ctx->ihv1[0];
-	uint32_t b = ctx->ihv[1] - ctx->ihv1[1];
-	uint32_t c = ctx->ihv[2] - ctx->ihv1[2];
-	uint32_t d = ctx->ihv[3] - ctx->ihv1[3];
-	uint32_t e = ctx->ihv[4] - ctx->ihv1[4];
-	unsigned i;
-
-#pragma GCC unroll 4
-	for (i = 80; i > 60; i -= 5) {
-		HASHCLASH_SHA1COMPRESS_ROUND4_STEP_BW(b, c, d, e, a, W, i - 1);
-		HASHCLASH_SHA1COMPRESS_ROUND4_STEP_BW(c, d, e, a, b, W, i - 2);
-		HASHCLASH_SHA1COMPRESS_ROUND4_STEP_BW(d, e, a, b, c, W, i - 3);
-		HASHCLASH_SHA1COMPRESS_ROUND4_STEP_BW(e, a, b, c, d, W, i - 4);
-		HASHCLASH_SHA1COMPRESS_ROUND4_STEP_BW(a, b, c, d, e, W, i - 5);
-		if (i == 70) {
-			SHA1_STORE_STATE(65)
-		}
-	}
-	HASHCLASH_SHA1COMPRESS_ROUND3_STEP_BW(b, c, d, e, a, W, 59);
-	HASHCLASH_SHA1COMPRESS_ROUND3_STEP_BW(c, d, e, a, b, W, 58);
-	SHA1_STORE_STATE(58)
+	uint32_t *s = ctx->states[58], *t = ctx->states[65];
+#ifdef SHA1DC_X86
+	enum { D, C, B, A };
+#else
+	enum { A, B, C, D };
+#endif
+	s[0] = rotate_right(snap[0][B], 2);
+	s[1] = snap[0][C];
+	s[2] = rotate_left(snap[1][C], 2);
+	s[3] = rotate_left(snap[1][D], 2);
+	s[4] = rotate_right(snap[0][A], 2);
+	t[0] = rotate_left(snap[3][D], 2);
+	t[1] = snap[2][A];
+	t[2] = rotate_right(snap[2][B], 2);
+	t[3] = snap[2][C];
+	t[4] = snap[2][D];
 }
 #endif
 
@@ -1904,7 +1945,8 @@ static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 	uint32_t ubc_dv_mask[DVMASKSIZE] = { 0xFFFFFFFF };
 	uint32_t ihvtmp[5];
 #ifdef SHA1DC_HW
-	int hw = ctx->ubc_check && sha1_hw_supported();
+	uint32_t snap[4][4];
+	int hw = ctx->ubc_check ? sha1_hw_supported() : 0;
 #endif
 
 	ctx->ihv1[0] = ctx->ihv[0];
@@ -1914,8 +1956,13 @@ static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 	ctx->ihv1[4] = ctx->ihv[4];
 
 #ifdef SHA1DC_HW
+#ifdef SHA1DC_X86
+	if (hw == SHA1DC_SHA_AVX512)
+		sha1_avx512_compress(ctx->ihv, block, ctx->m1, snap);
+	else
+#endif
 	if (hw)
-		sha1_hw_compress(ctx->ihv, block, ctx->m1);
+		sha1_hw_compress(ctx->ihv, block, ctx->m1, snap);
 	else
 #endif
 		sha1_compression_bytes(ctx->ihv, block, ctx->m1, ctx->states);
@@ -1931,7 +1978,7 @@ static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 		{
 #ifdef SHA1DC_HW
 			if (hw)
-				sha1_candidate_states(ctx);
+				sha1_candidate_states(ctx, snap);
 #endif
 			for (i = 0; sha1_dvs[i].dvType != 0; ++i)
 			{
