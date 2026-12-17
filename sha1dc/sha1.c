@@ -1714,51 +1714,24 @@ static void sha1_recompression_step(uint32_t step, uint32_t ihvin[5], uint32_t i
 
 
 
-#if !defined(_MSC_VER) && defined(__has_include) && !defined(SHA1DC_NO_HW) && !defined(SHA1DC_BIGENDIAN) && \
-	((defined(__clang__) && __clang_major__ >= 10) || \
-	 (defined(__GNUC__) && __GNUC__ >= 8))
-
-#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__)) && \
-	__has_include(<cpuid.h>) && __has_include(<immintrin.h>)
-#include <cpuid.h>
-#include <immintrin.h>
-#ifdef bit_SHA
-#define SHA1DC_HW
-
+#if !defined(SHA1DC_NO_HW) && !defined(SHA1DC_BIGENDIAN) && \
+	(defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 8))
+#include "sha1_simd.h"
+#ifdef SHA1_HW_X86
 #define SHA1DC_X86
+#define SHA1DC_HW
+#elif defined(SHA1_HW_ARM64)
+#define SHA1DC_HW
+#endif
+#endif
 
-enum {
-	SHA1DC_SHA = 1,
-	SHA1DC_SHA_AVX512
-};
-
-static int sha1_hw_probe(void)
-{
-	const unsigned simd = bit_SSE3 | bit_SSSE3;
-	const unsigned avx = bit_SSE4_1 | bit_SSE4_2 | bit_POPCNT |
-			     bit_XSAVE | bit_OSXSAVE | bit_AVX;
-	const unsigned wide = bit_AVX512F | bit_AVX512VL;
-	unsigned a, b, c, d, ecx, xcr0;
-
-	if (!__get_cpuid(1, &a, &b, &ecx, &d) || (ecx & simd) != simd ||
-	    !__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(b & bit_SHA))
-		return 0;
-	if ((ecx & avx) != avx || !(b & bit_AVX2))
-		return SHA1DC_SHA;
-	__asm__("xgetbv" : "=a"(xcr0), "=d"(d) : "c"(0));
-	if ((xcr0 & 0xe6) == 0xe6 && (b & wide) == wide &&
-	    (ecx & (bit_FMA | bit_F16C)) == (bit_FMA | bit_F16C))
-		return SHA1DC_SHA_AVX512;
-	return SHA1DC_SHA;
-}
-
-__attribute__((always_inline, target("sha,ssse3")))
+#ifdef SHA1DC_HW
+#ifdef SHA1DC_X86
+SHA1_SIMD_TARGET __attribute__((always_inline))
 static inline void sha1_x86_compress(uint32_t ihv[5], const unsigned char *block,
 				     uint32_t W[80], uint32_t snap[4][4])
 {
-	const __m128i reverse = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7,
-					     8, 9, 10, 11, 12, 13, 14, 15);
-	__m128i start = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)ihv), 0x1b);
+	__m128i start = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i_u *)ihv), 0x1b);
 	__m128i e = _mm_set_epi32(ihv[4], 0, 0, 0);
 	__m128i abcd = start, prev = start, m[8];
 	unsigned i;
@@ -1767,95 +1740,42 @@ static inline void sha1_x86_compress(uint32_t ihv[5], const unsigned char *block
 	for (i = 0; i < 20; i++) {
 		__m128i w, input;
 		if (i >= 14 && i < 18)
-			_mm_storeu_si128((__m128i *)snap[i - 14], abcd);
+			_mm_storeu_si128((__m128i_u *)snap[i - 14], abcd);
 		if (i < 4) {
-			w = _mm_loadu_si128((const __m128i *)(block + 16 * i));
-			w = _mm_shuffle_epi8(w, reverse);
+			w = sha1_load4(block + 16 * i);
 		} else if (i < 8) {
-			w = _mm_sha1msg1_epu32(m[i - 4], m[i - 3]);
-			w = _mm_xor_si128(w, m[i - 2]);
-			w = _mm_sha1msg2_epu32(w, m[i - 1]);
+			w = sha1_expand4(m[i - 4], m[i - 3], m[i - 2], m[i - 1]);
 		} else {
-			typedef uint32_t words4 __attribute__((vector_size(16)));
-			words4 x;
-			__m128i t = _mm_alignr_epi8(m[(i + 6) % 8], m[(i + 7) % 8], 8);
-			w = _mm_xor_si128(m[i % 8], m[(i + 1) % 8]);
-			w = _mm_xor_si128(w, _mm_xor_si128(m[(i + 4) % 8], t));
-			x = (words4)w;
-			w = (__m128i)((x << 2) | (x >> 30));
+			w = sha1_expand4_alt(m[(i + 6) % 8], m[(i + 7) % 8],
+					     m[i % 8], m[(i + 1) % 8], m[(i + 4) % 8]);
 		}
 		m[i % 8] = w;
-		_mm_storeu_si128((__m128i *)(W + 4 * i), _mm_shuffle_epi32(w, 0x1b));
+		_mm_storeu_si128((__m128i_u *)(W + 4 * i), _mm_shuffle_epi32(w, 0x1b));
 		input = i ? _mm_sha1nexte_epu32(prev, w) : _mm_add_epi32(e, w);
 		prev = abcd;
-		if (i < 5)
-			abcd = _mm_sha1rnds4_epu32(abcd, input, 0);
-		else if (i < 10)
-			abcd = _mm_sha1rnds4_epu32(abcd, input, 1);
-		else if (i < 15)
-			abcd = _mm_sha1rnds4_epu32(abcd, input, 2);
-		else
-			abcd = _mm_sha1rnds4_epu32(abcd, input, 3);
+		abcd = sha1_rounds4(abcd, input, 4 * i);
 	}
 	abcd = _mm_add_epi32(start, abcd);
-	_mm_storeu_si128((__m128i *)ihv, _mm_shuffle_epi32(abcd, 0x1b));
+	_mm_storeu_si128((__m128i_u *)ihv, _mm_shuffle_epi32(abcd, 0x1b));
 	e = _mm_sha1nexte_epu32(prev, e);
 	ihv[4] = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(e, 12));
 }
 
-__attribute__((target("sha,ssse3")))
+SHA1_SIMD_TARGET
 static void sha1_hw_compress(uint32_t ihv[5], const unsigned char *block,
 			      uint32_t W[80], uint32_t snap[4][4])
 {
 	sha1_x86_compress(ihv, block, W, snap);
 }
 
-__attribute__((target("sha,ssse3,avx512f,avx512vl")))
+SHA1_SIMD_WIDE
 static void sha1_avx512_compress(uint32_t ihv[5], const unsigned char *block,
 			          uint32_t W[80], uint32_t snap[4][4])
 {
 	sha1_x86_compress(ihv, block, W, snap);
 }
-#endif
-
-#elif defined(__AARCH64EL__) && defined(__ARM_NEON) && __has_include(<arm_neon.h>) && \
-	(!defined(__clang__) || __clang_major__ >= 16 || defined(__ARM_FEATURE_SHA2))
-#if defined(__linux__) && __has_include(<sys/auxv.h>) && __has_include(<asm/hwcap.h>)
-#include <sys/auxv.h>
-#include <asm/hwcap.h>
-#if defined(HWCAP_SHA1) && defined(HWCAP_ASIMD)
-#define SHA1DC_HW
-static int sha1_hw_probe(void)
-{
-	const unsigned long required = HWCAP_SHA1 | HWCAP_ASIMD;
-	return (getauxval(AT_HWCAP) & required) == required;
-}
-#endif
-#elif defined(_WIN32)
-#include <windows.h>
-#ifdef PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE
-#define SHA1DC_HW
-static int sha1_hw_probe(void)
-{
-	return IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE);
-}
-#endif
-#elif defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_SHA2)
-#define SHA1DC_HW
-static int sha1_hw_probe(void)
-{
-	return 1;
-}
-#endif
-
-#ifdef SHA1DC_HW
-#include <arm_neon.h>
-
-#if !defined(__clang__) && __GNUC__ < 13
-__attribute__((target("+crypto")))
-#elif !defined(__ARM_FEATURE_SHA2)
-__attribute__((target("+sha2")))
-#endif
+#else
+SHA1_SIMD_TARGET
 static void sha1_hw_compress(uint32_t ihv[5], const unsigned char *block,
 			      uint32_t W[80], uint32_t snap[4][4])
 {
@@ -1871,32 +1791,21 @@ static void sha1_hw_compress(uint32_t ihv[5], const unsigned char *block,
 		if (i >= 14 && i < 18)
 			vst1q_u32(snap[i - 14], abcd);
 		if (i < 4) {
-			uint8x16_t bytes = vld1q_u8(block + 16 * i);
-			w = vreinterpretq_u32_u8(vrev32q_u8(bytes));
+			w = sha1_load4(block + 16 * i);
 		} else {
-			w = vsha1su0q_u32(m[i % 4], m[(i + 1) % 4], m[(i + 2) % 4]);
-			w = vsha1su1q_u32(w, m[(i + 3) % 4]);
+			w = sha1_expand4(m[i % 4], m[(i + 1) % 4],
+					 m[(i + 2) % 4], m[(i + 3) % 4]);
 		}
 		m[i % 4] = w;
 		vst1q_u32(W + 4 * i, w);
-		if (i < 5)
-			abcd = vsha1cq_u32(abcd, e, vaddq_u32(w, vdupq_n_u32(0x5A827999)));
-		else if (i < 10)
-			abcd = vsha1pq_u32(abcd, e, vaddq_u32(w, vdupq_n_u32(0x6ED9EBA1)));
-		else if (i < 15)
-			abcd = vsha1mq_u32(abcd, e, vaddq_u32(w, vdupq_n_u32(0x8F1BBCDC)));
-		else
-			abcd = vsha1pq_u32(abcd, e, vaddq_u32(w, vdupq_n_u32(0xCA62C1D6)));
+		abcd = sha1_rounds4(abcd, e, w, 4 * i);
 		e = next_e;
 	}
 	vst1q_u32(ihv, vaddq_u32(start, abcd));
 	ihv[4] += e;
 }
 #endif
-#endif
-#endif
 
-#ifdef SHA1DC_HW
 static int sha1_hw_supported(void)
 {
 	static int supported = -1;
@@ -1904,7 +1813,7 @@ static int sha1_hw_supported(void)
 	if (ret < 0) {
 		unsigned i;
 
-		ret = sha1_hw_probe();
+		ret = sha1_simd_probe();
 		for (i = 0; sha1_dvs[i].dvType; i++)
 			if (sha1_dvs[i].testt != 58 && sha1_dvs[i].testt != 65)
 				ret = 0;
@@ -1957,7 +1866,7 @@ static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 
 #ifdef SHA1DC_HW
 #ifdef SHA1DC_X86
-	if (hw == SHA1DC_SHA_AVX512)
+	if (hw == SHA1_SIMD_SHA_AVX512)
 		sha1_avx512_compress(ctx->ihv, block, ctx->m1, snap);
 	else
 #endif
