@@ -214,18 +214,37 @@ static int have_sha1_hw(void)
 }
 
 /*
- * SHA1RNDS4 expects E added to the first message word. SHA1NEXTE
- * computes that sum for the next four rounds from the current A.
- * Its final use adds the last E to the saved state instead.
+ * SHA1RNDS4 takes E added to the first message word in the high lane.
+ * For the next four rounds E is the current A rotated right by two.
+ * The register constraints keep Clang from inserting a blend or
+ * folding the rotate into a masked add that needs a copy of w.
  */
+SHA1_SIMD_WIDE
+static inline __m128i sha1_next_wide(__m128i abcd, __m128i w)
+{
+	unsigned mask = 8;
+	__m128i e;
+
+	__asm__("" : "+r"(mask));
+	e = _mm_maskz_ror_epi32(mask, abcd, 2);
+	__asm__("" : "+v"(e));
+	return _mm_add_epi32(e, w);
+}
+
+SHA1_SIMD_TARGET __attribute__((always_inline))
+static inline __m128i sha1_next_e(__m128i abcd, __m128i w, int wide)
+{
+	return wide ? sha1_next_wide(abcd, w) : _mm_sha1nexte_epu32(abcd, w);
+}
+
 # define FOUR_ROUNDS(t) do { \
-	__m128i next = (alternate && group >= 4) ? \
+	__m128i next = (wide && group >= 4) ? \
 		sha1_expand4_alt(w2, w3, p0, p1, w0) : \
 		sha1_expand4(w0, w1, w2, w3); \
 	group++; \
 	prev = abcd; \
 	abcd = sha1_rounds4(abcd, ew, t); \
-	ew = _mm_sha1nexte_epu32(prev, w1); \
+	ew = sha1_next_e(prev, w1, wide); \
 	p0 = p1; \
 	p1 = p2; \
 	p2 = p3; \
@@ -238,7 +257,7 @@ static int have_sha1_hw(void)
 
 SHA1_SIMD_TARGET __attribute__((always_inline))
 static inline void sha1_x86_blocks(uint32_t state[5], const unsigned char *data,
-				    size_t blocks, int alternate)
+				    size_t blocks, int wide)
 {
 	__m128i abcd = _mm_loadu_si128((const void *)state);
 	__m128i e = _mm_slli_si128(_mm_cvtsi32_si128(state[4]), 12);
@@ -260,7 +279,7 @@ static inline void sha1_x86_blocks(uint32_t state[5], const unsigned char *data,
 		TWENTY_ROUNDS(FOUR_ROUNDS(60));
 
 		abcd = _mm_add_epi32(saved, abcd);
-		e = _mm_sha1nexte_epu32(prev, e);
+		e = sha1_next_e(prev, e, wide);
 		data += 64;
 	}
 	_mm_storeu_si128((void *)state, _mm_shuffle_epi32(abcd, 0x1b));
@@ -274,7 +293,7 @@ static void sha1_hw_blocks(uint32_t state[5], const unsigned char *data,
 	sha1_x86_blocks(state, data, blocks, 0);
 }
 
-SHA1_SIMD_WIDE
+SHA1_SIMD_WIDE __attribute__((flatten))
 static void sha1_avx512_blocks(uint32_t state[5], const unsigned char *data,
 			       size_t blocks)
 {
@@ -283,7 +302,9 @@ static void sha1_avx512_blocks(uint32_t state[5], const unsigned char *data,
 
 #elif defined(SHA1_HW_ARM64)
 
-/* After four rounds E is the old A rotated right by two. */
+/* After four rounds E is the old A rotated right by two.
+ * The register constraints keep Clang from inserting a blend or
+ * folding the rotate into a masked add that needs a copy of w. */
 # define FOUR_ROUNDS(t) do { \
 	uint32x4_t next = sha1_expand4(w0, w1, w2, w3); \
 	uint32_t next_e = vsha1h_u32(vgetq_lane_u32(abcd, 0)); \
