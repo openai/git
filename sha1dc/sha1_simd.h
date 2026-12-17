@@ -8,7 +8,8 @@
 #ifndef SHA1_SIMD_H
 #define SHA1_SIMD_H
 
-#if !defined(_MSC_VER) && defined(__has_include) && \
+#if (defined(__cplusplus) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L)) && \
+	!defined(_MSC_VER) && defined(__has_include) && \
 	((defined(__clang__) && __clang_major__ >= 10) || \
 	 (defined(__GNUC__) && __GNUC__ >= 7))
 
