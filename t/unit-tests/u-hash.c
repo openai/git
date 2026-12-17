@@ -167,33 +167,34 @@ void test_hash__zero_tree_literal(void)
 void test_hash__block_sha1_checksums(void)
 {
 #ifdef SHA1_BLK_UNSAFE
-	unsigned char data[257], expect[GIT_SHA1_RAWSZ], actual[GIT_SHA1_RAWSZ];
+	unsigned char data[1024], expect[GIT_SHA1_RAWSZ], actual[GIT_SHA1_RAWSZ];
 
 	for (size_t i = 0; i < sizeof(data); i++)
-		data[i] = (unsigned char)i;
+		data[i] = i % 251;
 
-	/* Cover both padding boundaries, unaligned blocks and partial updates. */
-	for (size_t len = 0; len < sizeof(data); len++) {
+	for (size_t len = 0; len <= sizeof(data); len++) {
+		const unsigned char *buf = data + sizeof(data) - len;
 		struct git_hash_ctx primary;
-		blk_SHA_CTX ctx, portable;
+		blk_SHA_CTX start = { 0 };
 		size_t split = len / 3;
+		int preferred;
 
 		git_hash_init(&primary, &hash_algos[GIT_HASH_SHA1]);
-		git_hash_update(&primary, data + 1, len);
+		git_hash_update(&primary, buf, len);
 		git_hash_final(expect, &primary);
 
-		blk_SHA1_Init(&ctx);
-		blk_SHA1_Update(&ctx, data + 1, split);
-		portable = ctx;
-		portable.use_hw = 0;
+		blk_SHA1_Init(&start);
+		preferred = start.use_hw;
+		start.use_hw = 0;
+		blk_SHA1_Update(&start, buf, split);
+		for (int hw = 0; hw <= preferred; hw++) {
+			blk_SHA_CTX ctx = start;
 
-		blk_SHA1_Update(&ctx, data + 1 + split, len - split);
-		blk_SHA1_Final(actual, &ctx);
-		cl_assert(!memcmp(expect, actual, sizeof(expect)));
-
-		blk_SHA1_Update(&portable, data + 1 + split, len - split);
-		blk_SHA1_Final(actual, &portable);
-		cl_assert(!memcmp(expect, actual, sizeof(expect)));
+			ctx.use_hw = hw;
+			blk_SHA1_Update(&ctx, buf + split, len - split);
+			blk_SHA1_Final(actual, &ctx);
+			cl_assert(!memcmp(expect, actual, sizeof(expect)));
+		}
 	}
 #else
 	cl_skip();
