@@ -34,6 +34,7 @@
 	topic = refs/heads/sl/codex/zlib-ng
 	topic = refs/heads/dr/codex/stash-reuse-cache-tree
 	topic = refs/heads/af/codex/required-push-negotiation
+	topic = refs/heads/sl/codex/sha1dc-hardware
 
 [branch "tb/codex/automation"]
 	remote = .
@@ -258,3 +259,10 @@
 	source-tip = 772653bcb2b069505961b0b10604b0abf5a13062
 	source-base = a3eae730133768ea334731d2f48a80aff724fb5d
 	merge = refs/heads/tb/codex/explicit-haves
+
+[branch "sl/codex/sha1dc-hardware"]
+	remote = .
+	source-ref = refs/heads/sl/codex/sha1dc-hardware
+	source-tip = 36bdb880909eeed539223b44e3e7cb01e007c5e1
+	source-base = 64f7bb70646c7f6474db4f4d88a5a4c6ec971de1
+	merge = refs/heads/sl/codex/posix-pack-performance
