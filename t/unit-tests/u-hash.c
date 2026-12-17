@@ -32,6 +32,42 @@ static void check_hash_data(const void *data, size_t data_length,
 		check_hash_data(literal, (sizeof(literal) - 1), expected_hashes); \
 	} while (0)
 
+void test_hash__sha1dc_blocks(void)
+{
+#if defined(platform_SHA_IS_SHA1DC) && !defined(DC_SHA1_EXTERNAL) && !defined(DC_SHA1_SUBMODULE)
+	SHA1_CTX ctx, reference;
+	unsigned char data[64 + 15];
+	uint32_t seed = 1;
+
+	SHA1DCInit(&ctx);
+	SHA1DCInit(&reference);
+	SHA1DCSetUseUBC(&reference, 0);
+
+	for (unsigned i = 0; i < 256; i++) {
+		unsigned char *block = data + (i % 16);
+		size_t split = i < 16 ? 0 : i % 64;
+		int candidate = i % 5 == 0;
+
+		for (unsigned j = 0; j < 64; j++) {
+			seed = seed * 1664525u + 1013904223u;
+			block[j] = candidate ? '9' : seed >> 24;
+		}
+
+		SHA1DCUpdate(&reference, (const char *)block, 64);
+		SHA1DCUpdate(&ctx, (const char *)block, split);
+		SHA1DCUpdate(&ctx, (const char *)block + split, 64 - split);
+		cl_assert(!memcmp(ctx.ihv, reference.ihv, sizeof(ctx.ihv)));
+		cl_assert(!memcmp(ctx.m1, reference.m1, sizeof(ctx.m1)));
+		if (candidate) {
+			cl_assert(!memcmp(ctx.states[58], reference.states[58], sizeof(ctx.states[58])));
+			cl_assert(!memcmp(ctx.states[65], reference.states[65], sizeof(ctx.states[65])));
+		}
+	}
+#else
+	cl_skip();
+#endif
+}
+
 void test_hash__empty_string(void)
 {
 	TEST_HASH_STR("",
