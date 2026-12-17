@@ -5,6 +5,7 @@
 #if defined(platform_SHA_IS_SHA1DC) && !defined(DC_SHA1_EXTERNAL) && !defined(DC_SHA1_SUBMODULE)
 #define TEST_SHA1DC
 #include "sha1dc/ubc_check.h"
+#include "sha1dc/sha1_hw.h"
 #endif
 
 static void check_hash_data(const void *data, size_t data_length,
@@ -44,6 +45,15 @@ static const uint32_t single_vector_seeds[] = {
 	111, 3404, 88, 6676, 566, 52, 99, 47428,
 	132, 456, 975, 47525, 27051, 720, 11653, 68881,
 };
+
+static uint32_t generate_block(unsigned char block[64], uint32_t seed)
+{
+	for (unsigned j = 0; j < 64; j++) {
+		seed = seed * 1664525u + 1013904223u;
+		block[j] = seed >> 24;
+	}
+	return seed;
+}
 #endif
 
 void test_hash__sha1dc_blocks(void)
@@ -51,6 +61,7 @@ void test_hash__sha1dc_blocks(void)
 #ifdef TEST_SHA1DC
 	SHA1_CTX ctx, reference;
 	unsigned char data[64 + 15];
+	unsigned char actual[20], expected[20];
 	uint32_t seed = 1;
 
 	SHA1DCInit(&ctx);
@@ -65,22 +76,78 @@ void test_hash__sha1dc_blocks(void)
 		if (i < ARRAY_SIZE(single_vector_seeds))
 			seed = single_vector_seeds[i];
 
-		for (unsigned j = 0; j < 64; j++) {
-			seed = seed * 1664525u + 1013904223u;
-			block[j] = seed >> 24;
-		}
-
+		seed = generate_block(block, seed);
 		SHA1DCUpdate(&reference, (const char *)block, 64);
 		SHA1DCUpdate(&ctx, (const char *)block, split);
 		SHA1DCUpdate(&ctx, (const char *)block + split, 64 - split);
 		cl_assert(!memcmp(ctx.ihv, reference.ihv, sizeof(ctx.ihv)));
-		cl_assert(!memcmp(ctx.m1, reference.m1, sizeof(ctx.m1)));
 		ubc_check(reference.m1, mask);
 		if (i < ARRAY_SIZE(single_vector_seeds))
 			cl_assert(mask[0] == ((uint32_t)1 << i));
-		if (mask[0]) {
-			cl_assert(!memcmp(ctx.states[58], reference.states[58], sizeof(ctx.states[58])));
-			cl_assert(!memcmp(ctx.states[65], reference.states[65], sizeof(ctx.states[65])));
+#ifdef SHA1DC_HW
+		if (sha1_hw_supported())
+			sha1_order_schedule(reference.m1);
+#endif
+		cl_assert(!memcmp(ctx.m1, reference.m1, sizeof(ctx.m1)));
+	}
+	cl_assert(!SHA1DCFinal(actual, &ctx));
+	cl_assert(!SHA1DCFinal(expected, &reference));
+	cl_assert(!memcmp(actual, expected, sizeof(actual)));
+#else
+	cl_skip();
+#endif
+}
+
+#ifdef SHA1DC_HW
+SHA1_SIMD_TARGET
+static uint32_t compress_block(SHA1_CTX *ctx, const unsigned char *block,
+			       uint32_t snap[3][4])
+{
+	SHA1DCInit(ctx);
+	return sha1_hw_compress(ctx->ihv, block, ctx->m1, snap);
+}
+#endif
+
+void test_hash__sha1dc_vectors(void)
+{
+#ifdef SHA1DC_HW
+	SHA1_CTX ctx, ref;
+	uint32_t words[16], snap[3][4], mask[DVMASKSIZE];
+	unsigned char block[64];
+
+	if (!sha1_hw_supported())
+		cl_skip();
+
+	for (unsigned i = 0; i < ARRAY_SIZE(single_vector_seeds); i++) {
+		generate_block(block, single_vector_seeds[i]);
+		SHA1DCInit(&ref);
+		SHA1DCSetDetectReducedRoundCollision(&ref, 1);
+		SHA1DCUpdate(&ref, (const char *)block, sizeof(block));
+		ubc_check(ref.m1, mask);
+		cl_assert_equal_u(mask[0], (uint32_t)1 << i);
+		cl_assert_equal_u(mask[0], compress_block(&ctx, block, snap));
+
+		for (unsigned j = 0; j < ARRAY_SIZE(words); j++)
+			words[j] = htonl(ref.m2[j]);
+		sha1_compression_states(ref.ihv2, words, ref.m1, ref.states);
+		cl_assert(!memcmp(ref.m1, ref.m2, sizeof(ref.m1)));
+		memcpy(ctx.ihv, ref.ihv2, sizeof(ctx.ihv));
+		cl_assert(sha1_hw_recompress(&ctx, &sha1_dvs[i], snap));
+		for (unsigned j = 0; j < 160; j++) {
+			ctx.ihv[j / 32] ^= (uint32_t)1 << (j % 32);
+			cl_assert(!sha1_hw_recompress(&ctx, &sha1_dvs[i], snap));
+			ctx.ihv[j / 32] ^= (uint32_t)1 << (j % 32);
+		}
+
+		for (unsigned j = 0; j < 512; j++) {
+			block[j / 8] ^= 1u << (j % 8);
+			memcpy(words, block, sizeof(words));
+			SHA1DCInit(&ref);
+			sha1_compression_states(ref.ihv, words, ref.m1, ref.states);
+			ubc_check(ref.m1, mask);
+			cl_assert_equal_u(mask[0], compress_block(&ctx, block, snap));
+			cl_assert(!memcmp(ctx.ihv, ref.ihv, sizeof(ctx.ihv)));
+			block[j / 8] ^= 1u << (j % 8);
 		}
 	}
 #else
