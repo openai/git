@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <string.h>
 
 typedef uint8_t uint8x16_t __attribute__((vector_size(16)));
 typedef uint16_t uint16x8_t __attribute__((vector_size(16)));
@@ -6,7 +7,16 @@ typedef uint32_t uint32x4_t __attribute__((vector_size(16)));
 
 #ifdef SHA1DC_X86
 typedef uint32x4_t __m128i;
+typedef uint8_t __m128i_u[16];
 #define _mm_setr_epi8(...) ((__m128i)(uint8x16_t){ __VA_ARGS__ })
+
+static __m128i _mm_loadu_si128(const __m128i_u *p)
+{
+	__m128i x;
+
+	memcpy(&x, p, sizeof(x));
+	return x;
+}
 
 static __m128i _mm_unpacklo_epi32(__m128i x, __m128i y)
 {
@@ -95,6 +105,11 @@ static uint16x8_t vextq_u16(uint16x8_t x, uint16x8_t y, unsigned n)
 		r[i] = i + n < 8 ? x[i + n] : y[i + n - 8];
 	return r;
 }
+
+static uint32x4_t vld1q_u32(const uint32_t *w)
+{
+	return (uint32x4_t){ w[0], w[1], w[2], w[3] };
+}
 #else
 #error "Select an architecture to check"
 #endif
@@ -109,20 +124,15 @@ static uint16x8_t vextq_u16(uint16x8_t x, uint16x8_t y, unsigned n)
 
 static struct ubc_planes gather(const uint32_t *w)
 {
-	uint32x4_t m[8];
 #ifdef SHA1DC_X86
-	for (unsigned i = 0; i < 32; i++)
-		m[i / 4][3 - i % 4] = w[32 + i];
-	return ubc_join(ubc_shani(m[0], m[1], m[2], m[3]),
-			ubc_shani(m[4], m[5], m[6], m[7]));
-#else
-	uint8x16_t halves[2];
+	uint32x4_t m[8];
 
 	for (unsigned i = 0; i < 32; i++)
-		m[i / 4][i % 4] = w[32 + i];
-	halves[0] = ubc_neon_half(m);
-	halves[1] = ubc_neon_half(m + 4);
-	return ubc_neon(halves);
+		m[i / 4][3 - i % 4] = w[32 + i];
+	return ubc_join(ubc_ssse3(m[0], m[1], m[2], m[3], UBC_REVERSE),
+			ubc_ssse3(m[4], m[5], m[6], m[7], UBC_REVERSE));
+#else
+	return ubc_gather(w);
 #endif
 }
 
@@ -130,6 +140,11 @@ int main(void)
 {
 	uint32_t w[80], ordered[80], reference;
 	struct ubc_planes planes;
+#ifdef SHA1DC_X86
+	const enum ubc_order order = UBC_REVERSE;
+#else
+	const enum ubc_order order = UBC_FORWARD;
+#endif
 
 	__CPROVER_havoc_object(&w);
 	for (unsigned i = 0; i < 80; i++) {
@@ -150,7 +165,11 @@ int main(void)
 		__CPROVER_assert(((planes.b29 >> i) & 1) == ((word >> 29) & 1), "bit 29");
 	}
 	ubc_check(w, &reference);
-	__CPROVER_assert(ubc_finish(ordered, ubc_candidates(planes)) == reference,
+	__CPROVER_assert(ubc_finish(ordered, ubc_candidates(planes), order) == reference,
 			 "hardware filter matches the portable SHA1DC mask");
+
+	planes = ubc_gather(w);
+	__CPROVER_assert(ubc_finish(w, ubc_candidates(planes), UBC_FORWARD) == reference,
+			 "filter on a forward schedule matches the portable SHA1DC mask");
 	return 0;
 }

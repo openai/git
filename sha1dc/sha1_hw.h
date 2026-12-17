@@ -32,7 +32,10 @@
 #endif
 
 #ifdef SHA1DC_HW
-static int sha1_hw_table_matches(void)
+#ifdef SHA1_HW_ARM64
+__attribute__((always_inline))
+#endif
+static inline int sha1_hw_table_matches(void)
 {
 	static const unsigned char kb[32][2] = {
 		{43,0}, {44,0}, {45,0}, {46,0}, {46,2}, {47,0}, {47,2}, {48,0},
@@ -67,6 +70,8 @@ static inline int sha1_hw_supported(void)
 #endif
 
 #if defined(SHA1DC_HW) || defined(SHA1DC_CHECK_UBC)
+enum ubc_order { UBC_FORWARD, UBC_REVERSE };
+
 struct ubc_planes {
 	uint32_t b1, b4, b6, b29;
 };
@@ -88,9 +93,12 @@ UBC_INLINE struct ubc_planes ubc_join(struct ubc_planes lo, struct ubc_planes hi
 }
 
 __attribute__((target("ssse3")))
-UBC_INLINE struct ubc_planes ubc_shani(__m128i x, __m128i y, __m128i z, __m128i w)
+UBC_INLINE struct ubc_planes ubc_ssse3(__m128i x, __m128i y, __m128i z, __m128i w,
+					       enum ubc_order order)
 {
-	__m128i sel = _mm_setr_epi8(12, 8, 4, 0, 15, 11, 7, 3, 0, 0, 0, 0, 0, 0, 0, 0);
+	__m128i sel = order == UBC_REVERSE
+		? _mm_setr_epi8(12, 8, 4, 0, 15, 11, 7, 3, 0, 0, 0, 0, 0, 0, 0, 0)
+		: _mm_setr_epi8(0, 4, 8, 12, 3, 7, 11, 15, 0, 0, 0, 0, 0, 0, 0, 0);
 	__m128i a = _mm_unpacklo_epi32(_mm_shuffle_epi8(x, sel), _mm_shuffle_epi8(y, sel));
 	__m128i b = _mm_unpacklo_epi32(_mm_shuffle_epi8(z, sel), _mm_shuffle_epi8(w, sel));
 	__m128i lo = _mm_unpacklo_epi64(a, b), hi = _mm_unpackhi_epi64(a, b);
@@ -101,6 +109,21 @@ UBC_INLINE struct ubc_planes ubc_shani(__m128i x, __m128i y, __m128i z, __m128i 
 		(uint32_t)_mm_movemask_epi8(_mm_slli_epi16(hi, 2))
 	};
 	return result;
+}
+
+__attribute__((target("ssse3")))
+UBC_INLINE struct ubc_planes ubc_gather_half(const uint32_t *w)
+{
+	return ubc_ssse3(_mm_loadu_si128((const __m128i_u *)w),
+			 _mm_loadu_si128((const __m128i_u *)(w + 4)),
+			 _mm_loadu_si128((const __m128i_u *)(w + 8)),
+			 _mm_loadu_si128((const __m128i_u *)(w + 12)), UBC_FORWARD);
+}
+
+__attribute__((target("ssse3")))
+UBC_INLINE struct ubc_planes ubc_gather(const uint32_t *w)
+{
+	return ubc_join(ubc_gather_half(w + 32), ubc_gather_half(w + 48));
 }
 
 #undef UBC_INLINE
@@ -129,6 +152,19 @@ static inline struct ubc_planes ubc_neon(const uint8x16_t halves[2])
 		vgetq_lane_u32(v, 2), vgetq_lane_u32(v, 3)
 	};
 	return result;
+}
+
+static inline struct ubc_planes ubc_gather(const uint32_t *w)
+{
+	uint32x4_t m[8] = {
+		vld1q_u32(w + 32), vld1q_u32(w + 36),
+		vld1q_u32(w + 40), vld1q_u32(w + 44),
+		vld1q_u32(w + 48), vld1q_u32(w + 52),
+		vld1q_u32(w + 56), vld1q_u32(w + 60),
+	};
+	uint8x16_t halves[2] = { ubc_neon_half(m), ubc_neon_half(m + 4) };
+
+	return ubc_neon(halves);
 }
 #endif
 
@@ -165,11 +201,12 @@ static inline uint32_t ubc_candidates(struct ubc_planes v)
 #define SHA1DC_W(w, i) ((w)[(i)])
 #endif
 
-static inline uint32_t ubc_finish(const uint32_t *w, uint32_t candidates)
+static inline uint32_t ubc_finish(const uint32_t *w, uint32_t candidates, enum ubc_order order)
 {
 	uint32_t result = 0;
 
-#define NE(i, a, j, b) (((SHA1DC_W(w, i) >> (a)) ^ (SHA1DC_W(w, j) >> (b))) & 1u)
+#define WORD(i) w[order == UBC_REVERSE ? 79 - (i) : (i)]
+#define NE(i, a, j, b) (((WORD(i) >> (a)) ^ (WORD(j) >> (b))) & 1u)
 #define EQ(i, a, j, b) (NE(i, a, j, b) ^ 1u)
 #define DV(n, bit, tests) case n: result |= (tests) << (bit); break
 	while (__builtin_expect(!!candidates, 0)) {
@@ -211,9 +248,11 @@ static inline uint32_t ubc_finish(const uint32_t *w, uint32_t candidates)
 	}
 #undef DV
 #undef EQ
+#undef WORD
 #undef NE
 	return result;
 }
+
 #endif
 
 #ifdef SHA1DC_HW
@@ -283,8 +322,8 @@ static inline uint32_t sha1_hw_compress(SHA1_CTX *ctx, const unsigned char *bloc
 		m[i % 8] = w;
 		_mm_storeu_si128((__m128i_u *)(W + 76 - 4 * i), w);
 		if (i == 15) {
-			struct ubc_planes lo = ubc_shani(m[0], m[1], m[2], m[3]);
-			struct ubc_planes hi = ubc_shani(m[4], m[5], m[6], m[7]);
+			struct ubc_planes lo = ubc_ssse3(m[0], m[1], m[2], m[3], UBC_REVERSE);
+			struct ubc_planes hi = ubc_ssse3(m[4], m[5], m[6], m[7], UBC_REVERSE);
 			mask = ubc_candidates(ubc_join(lo, hi));
 		}
 		input = i ? _mm_sha1nexte_epu32(prev, w) : _mm_add_epi32(e, w);
@@ -297,7 +336,7 @@ static inline uint32_t sha1_hw_compress(SHA1_CTX *ctx, const unsigned char *bloc
 	if (__builtin_expect(!mask, 1))
 		return 0;
 #endif
-	return ubc_finish(W, mask);
+	return ubc_finish(W, mask, UBC_REVERSE);
 }
 
 #else
@@ -333,7 +372,7 @@ static inline uint32_t sha1_hw_compress(SHA1_CTX *ctx, const unsigned char *bloc
 	}
 	vst1q_u32(ihv, vaddq_u32(start, abcd));
 	ihv[4] += e;
-	return ubc_finish(W, ubc_candidates(ubc_neon(halves)));
+	return ubc_finish(W, ubc_candidates(ubc_neon(halves)), UBC_FORWARD);
 }
 #endif
 

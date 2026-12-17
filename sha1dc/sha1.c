@@ -1722,6 +1722,35 @@ static void sha1_collision(SHA1_CTX *ctx)
 	}
 }
 
+#ifdef SHA1DC_HW
+#ifdef SHA1DC_X86
+__attribute__((target("ssse3")))
+#endif
+__attribute__((noinline, flatten))
+static uint32_t sha1_simd_filter(const uint32_t w[80])
+{
+	return ubc_finish(w, ubc_candidates(ubc_gather(w)), UBC_FORWARD);
+}
+
+static void sha1_software_filter(const uint32_t w[80], uint32_t mask[DVMASKSIZE])
+{
+	static int compatible = -1;
+	int use_simd = __atomic_load_n(&compatible, __ATOMIC_RELAXED);
+
+	if (use_simd < 0) {
+		use_simd = sha1_hw_table_matches() && sha1_filter_simd_available();
+		__atomic_store_n(&compatible, use_simd, __ATOMIC_RELAXED);
+	}
+	if (!use_simd) {
+		ubc_check(w, mask);
+		return;
+	}
+	mask[0] = sha1_simd_filter(w);
+}
+#else
+#define sha1_software_filter ubc_check
+#endif
+
 static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 {
 	unsigned i, j;
@@ -1734,7 +1763,7 @@ static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 	{
 		if (ctx->ubc_check)
 		{
-			ubc_check(ctx->m1, ubc_dv_mask);
+			sha1_software_filter(ctx->m1, ubc_dv_mask);
 		}
 
 		if (ubc_dv_mask[0] != 0)
