@@ -82,8 +82,17 @@ void test_hash__sha1dc_blocks(void)
 		SHA1DCUpdate(&ctx, (const char *)block + split, 64 - split);
 		cl_assert(!memcmp(ctx.ihv, reference.ihv, sizeof(ctx.ihv)));
 		ubc_check(reference.m1, mask);
-		if (i < ARRAY_SIZE(single_vector_seeds))
+		if (i < ARRAY_SIZE(single_vector_seeds)) {
+			SHA1_CTX portable;
+
 			cl_assert(mask[0] == ((uint32_t)1 << i));
+			SHA1DCInit(&portable);
+			SHA1DCSetDetectReducedRoundCollision(&portable, 1);
+			SHA1DCUpdate(&portable, (const char *)block, 64);
+			for (unsigned j = 0; j < ARRAY_SIZE(portable.m2); j++)
+				cl_assert_equal_u(reference.m1[j] ^ sha1_dvs[i].dm[j],
+						  portable.m2[j]);
+		}
 #ifdef SHA1DC_HW
 		if (sha1_hw_supported())
 			sha1_order_schedule(reference.m1);

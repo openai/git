@@ -1743,8 +1743,19 @@ static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 			{
 				if (ubc_dv_mask[0] & ((uint32_t)(1) << sha1_dvs[i].maskb))
 				{
+#if defined(SHA1DC_HW) && defined(__AARCH64EL__) && !defined(__clang__)
+#pragma GCC unroll 10
+					for (j = 0; j < 80; j += 8) {
+						const uint32_t *w = ctx->m1 + j, *dm = sha1_dvs[i].dm + j;
+						uint32x4_t lo = vld1q_u32(w) ^ vld1q_u32(dm);
+						uint32x4_t hi = vld1q_u32(w + 4) ^ vld1q_u32(dm + 4);
+						vst1q_u32(ctx->m2 + j, lo);
+						vst1q_u32(ctx->m2 + j + 4, hi);
+					}
+#else
 					for (j = 0; j < 80; ++j)
 						ctx->m2[j] = ctx->m1[j] ^ sha1_dvs[i].dm[j];
+#endif
 
 					sha1_recompression_step(sha1_dvs[i].testt, ctx->ihv2, ihvtmp, ctx->m2, ctx->states[sha1_dvs[i].testt]);
 
