@@ -1848,14 +1848,15 @@ static void sha1_candidate_states(SHA1_CTX *ctx, uint32_t snap[4][4])
 }
 #endif
 
-static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
+static void sha1_process(SHA1_CTX* ctx, const unsigned char *block, int hw)
 {
 	unsigned i, j;
 	uint32_t ubc_dv_mask[DVMASKSIZE] = { 0xFFFFFFFF };
 	uint32_t ihvtmp[5];
 #ifdef SHA1DC_HW
 	uint32_t snap[4][4];
-	int hw = ctx->ubc_check ? sha1_hw_supported() : 0;
+#else
+	(void)hw;
 #endif
 
 	ctx->ihv1[0] = ctx->ihv[0];
@@ -1916,6 +1917,20 @@ static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 			}
 		}
 	}
+}
+
+static void sha1_blocks(SHA1_CTX *ctx, const unsigned char *block, size_t count)
+{
+	int hw = 0;
+
+#ifdef SHA1DC_HW
+	if (ctx->ubc_check)
+		hw = sha1_hw_supported();
+#endif
+	do {
+		sha1_process(ctx, block, hw);
+		block += 64;
+	} while (--count);
 }
 
 void SHA1DCInit(SHA1_CTX* ctx)
@@ -1986,23 +2001,24 @@ void SHA1DCUpdate(SHA1_CTX* ctx, const char* buf, size_t len)
 	{
 		ctx->total += fill;
 		memcpy(ctx->buffer + left, buf, fill);
-		sha1_process(ctx, ctx->buffer);
+		sha1_blocks(ctx, ctx->buffer, 1);
 		buf += fill;
 		len -= fill;
 		left = 0;
 	}
 	while (len >= 64)
 	{
-		ctx->total += 64;
-
 #ifndef SHA1DC_FORCE_ALIGNED_ACCESS
-		sha1_process(ctx, (const unsigned char *)buf);
+		size_t bytes = len - (len & 63);
+		sha1_blocks(ctx, (const unsigned char *)buf, bytes / 64);
 #else
-		memcpy(ctx->buffer, buf, 64);
-		sha1_process(ctx, ctx->buffer);
+		size_t bytes = 64;
+		memcpy(ctx->buffer, buf, bytes);
+		sha1_blocks(ctx, ctx->buffer, 1);
 #endif
-		buf += 64;
-		len -= 64;
+		ctx->total += bytes;
+		buf += bytes;
+		len -= bytes;
 	}
 	if (len > 0)
 	{
@@ -2036,7 +2052,7 @@ int SHA1DCFinal(unsigned char output[20], SHA1_CTX *ctx)
 	ctx->buffer[61] = (unsigned char)(total >> 16);
 	ctx->buffer[62] = (unsigned char)(total >> 8);
 	ctx->buffer[63] = (unsigned char)(total);
-	sha1_process(ctx, ctx->buffer);
+	sha1_blocks(ctx, ctx->buffer, 1);
 	output[0] = (unsigned char)(ctx->ihv[0] >> 24);
 	output[1] = (unsigned char)(ctx->ihv[0] >> 16);
 	output[2] = (unsigned char)(ctx->ihv[0] >> 8);
