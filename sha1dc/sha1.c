@@ -1753,7 +1753,12 @@ static void sha1_software_filter(const uint32_t w[80], uint32_t mask[DVMASKSIZE]
 
 static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 {
-	unsigned i, j;
+#if defined(SHA1DC_HW) && (!defined(__clang__) || defined(SHA1_HW_ARM64))
+	size_t i;
+#else
+	unsigned i;
+#endif
+	unsigned j;
 	uint32_t ubc_dv_mask[DVMASKSIZE] = { 0xFFFFFFFF };
 	uint32_t ihvtmp[5];
 	memcpy(ctx->ihv1, ctx->ihv, sizeof(ctx->ihv));
@@ -1780,6 +1785,18 @@ static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 						uint32x4_t hi = vld1q_u32(w + 4) ^ vld1q_u32(dm + 4);
 						vst1q_u32(ctx->m2 + j, lo);
 						vst1q_u32(ctx->m2 + j + 4, hi);
+					}
+#elif defined(SHA1DC_X86_64) && !defined(__clang__)
+					typedef uint32_t u32x4 __attribute__((vector_size(16)));
+#pragma GCC unroll 10
+					for (j = 0; j < 80; j += 8) {
+						u32x4 w[2], dm[2];
+
+						memcpy(w, ctx->m1 + j, sizeof(w));
+						memcpy(dm, sha1_dvs[i].dm + j, sizeof(dm));
+						w[0] ^= dm[0];
+						w[1] ^= dm[1];
+						memcpy(ctx->m2 + j, w, sizeof(w));
 					}
 #else
 					for (j = 0; j < 80; ++j)
