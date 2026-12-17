@@ -1731,8 +1731,8 @@ SHA1_SIMD_TARGET __attribute__((always_inline))
 static inline void sha1_x86_compress(uint32_t ihv[5], const unsigned char *block,
 				     uint32_t W[80], uint32_t snap[4][4])
 {
-	__m128i start = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i_u *)ihv), 0x1b);
-	__m128i e = _mm_set_epi32(ihv[4], 0, 0, 0);
+	__m128i start = sha1_load_abcd(ihv);
+	__m128i e = sha1_load_e(ihv);
 	__m128i abcd = start, prev = start, m[8];
 	unsigned i;
 
@@ -1756,9 +1756,9 @@ static inline void sha1_x86_compress(uint32_t ihv[5], const unsigned char *block
 		abcd = sha1_rounds4(abcd, input, 4 * i);
 	}
 	abcd = _mm_add_epi32(start, abcd);
-	_mm_storeu_si128((__m128i_u *)ihv, _mm_shuffle_epi32(abcd, 0x1b));
+	sha1_store_abcd(ihv, abcd);
 	e = _mm_sha1nexte_epu32(prev, e);
-	ihv[4] = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(e, 12));
+	sha1_store_e(ihv, e);
 }
 
 SHA1_SIMD_TARGET

@@ -52,6 +52,26 @@ static inline int sha1_simd_probe(void)
 	return SHA1_SIMD_SHA;
 }
 
+SHA1_SIMD_INLINE __m128i sha1_load_abcd(const uint32_t h[5])
+{
+	return _mm_shuffle_epi32(_mm_loadu_si128((const __m128i_u *)h), 0x1b);
+}
+
+SHA1_SIMD_INLINE __m128i sha1_load_e(const uint32_t h[5])
+{
+	return _mm_set_epi32(h[4], 0, 0, 0);
+}
+
+SHA1_SIMD_INLINE void sha1_store_abcd(uint32_t h[5], __m128i abcd)
+{
+	_mm_storeu_si128((__m128i_u *)h, _mm_shuffle_epi32(abcd, 0x1b));
+}
+
+SHA1_SIMD_INLINE void sha1_store_e(uint32_t h[5], __m128i e)
+{
+	h[4] = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(e, 12));
+}
+
 SHA1_SIMD_INLINE __m128i sha1_load4(const unsigned char *p)
 {
 	const __m128i reverse = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7,

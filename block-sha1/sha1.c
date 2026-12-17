@@ -259,10 +259,9 @@ SHA1_SIMD_TARGET __attribute__((always_inline))
 static inline void sha1_x86_blocks(uint32_t state[5], const unsigned char *data,
 				    size_t blocks, int wide)
 {
-	__m128i abcd = _mm_loadu_si128((const void *)state);
 	__m128i e = _mm_slli_si128(_mm_cvtsi32_si128(state[4]), 12);
+	__m128i abcd = sha1_load_abcd(state);
 
-	abcd = _mm_shuffle_epi32(abcd, 0x1b);
 	while (blocks--) {
 		__m128i w0 = sha1_load4(data);
 		__m128i w1 = sha1_load4(data + 16);
@@ -282,8 +281,8 @@ static inline void sha1_x86_blocks(uint32_t state[5], const unsigned char *data,
 		e = sha1_next_e(prev, e, wide);
 		data += 64;
 	}
-	_mm_storeu_si128((void *)state, _mm_shuffle_epi32(abcd, 0x1b));
-	state[4] = (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(e, 12));
+	sha1_store_abcd(state, abcd);
+	sha1_store_e(state, e);
 }
 
 SHA1_SIMD_TARGET
