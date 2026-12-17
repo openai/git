@@ -132,11 +132,15 @@
 
 #define sha1_mix(W, t)  (rotate_left(W[t - 3] ^ W[t - 8] ^ W[t - 14] ^ W[t - 16], 1))
 
-#ifdef SHA1DC_BIGENDIAN
-	#define sha1_load(m, t, temp)  { temp = m[t]; }
-#else
-	#define sha1_load(m, t, temp)  { temp = m[t]; sha1_bswap32(temp); }
+static uint32_t sha1_load(const void *m, unsigned t)
+{
+	uint32_t word;
+	memcpy(&word, (const unsigned char *)m + t * sizeof(word), sizeof(word));
+#ifndef SHA1DC_BIGENDIAN
+	sha1_bswap32(word);
 #endif
+	return word;
+}
 
 #define sha1_store(W, t, x)	*(volatile uint32_t *)&W[t] = x
 
@@ -164,7 +168,7 @@
 	{ b = rotate_right(b, 30); e -= rotate_left(a, 5) + sha1_f4(b,c,d) + 0xCA62C1D6 + m[t]; }
 
 #define SHA1COMPRESS_FULL_ROUND1_STEP_LOAD(a, b, c, d, e, m, W, t, temp) \
-	{sha1_load(m, t, temp); sha1_store(W, t, temp); e += temp + rotate_left(a, 5) + sha1_f1(b,c,d) + 0x5A827999; b = rotate_left(b, 30);}
+	{temp = sha1_load(m, t); sha1_store(W, t, temp); e += temp + rotate_left(a, 5) + sha1_f1(b,c,d) + 0x5A827999; b = rotate_left(b, 30);}
 
 #define SHA1COMPRESS_FULL_ROUND1_STEP_EXPAND(a, b, c, d, e, W, t, temp) \
 	{temp = sha1_mix(W, t); sha1_store(W, t, temp); e += temp + rotate_left(a, 5) + sha1_f1(b,c,d) + 0x5A827999; b = rotate_left(b, 30); }
@@ -376,7 +380,7 @@ static void sha1_compression_W(uint32_t ihv[5], const uint32_t W[80])
 
 
 
-void sha1_compression_states(uint32_t ihv[5], const uint32_t m[16], uint32_t W[80], uint32_t states[80][5])
+static void sha1_compression_bytes(uint32_t ihv[5], const void *m, uint32_t W[80], uint32_t states[80][5])
 {
 	uint32_t a = ihv[0], b = ihv[1], c = ihv[2], d = ihv[3], e = ihv[4];
 	uint32_t temp;
@@ -794,6 +798,10 @@ void sha1_compression_states(uint32_t ihv[5], const uint32_t m[16], uint32_t W[8
 }
 
 
+void sha1_compression_states(uint32_t ihv[5], const uint32_t m[16], uint32_t W[80], uint32_t states[80][5])
+{
+	sha1_compression_bytes(ihv, m, W, states);
+}
 
 
 #define SHA1_RECOMPRESS(t) \
@@ -1860,7 +1868,7 @@ static int sha1_hw_supported(void)
 
 /*
  * Undo feed-forward and the last rounds to recover the verifier's states.
- * Use only the schedule that passed UBC: the input may be a mutable mmap.
+ * Re-reading a mutable mapping here could verify a different block.
  */
 static void sha1_candidate_states(SHA1_CTX *ctx)
 {
@@ -1890,13 +1898,6 @@ static void sha1_candidate_states(SHA1_CTX *ctx)
 }
 #endif
 
-static void sha1_sw_compress(SHA1_CTX *ctx, const void *block)
-{
-	uint32_t words[16];
-	memcpy(words, block, sizeof(words));
-	sha1_compression_states(ctx->ihv, words, ctx->m1, ctx->states);
-}
-
 static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 {
 	unsigned i, j;
@@ -1917,7 +1918,7 @@ static void sha1_process(SHA1_CTX* ctx, const unsigned char *block)
 		sha1_hw_compress(ctx->ihv, block, ctx->m1);
 	else
 #endif
-		sha1_sw_compress(ctx, block);
+		sha1_compression_bytes(ctx->ihv, block, ctx->m1, ctx->states);
 
 	if (ctx->detect_coll)
 	{
