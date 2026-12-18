@@ -12,6 +12,7 @@
 #include "hashmap.h"
 #include "mem-pool.h"
 #include "oid-array.h"
+#include "parse.h"
 #include "progress.h"
 #include "promisor-remote.h"
 #include "string-list.h"
@@ -1077,6 +1078,335 @@ static void record_if_better(struct diff_score m[], struct diff_score *o)
 		m[worst] = *o;
 }
 
+#if (defined(__linux__) || defined(__APPLE__)) && defined(__LP64__) && \
+	defined(__GNUC__) && defined(MAP_ANONYMOUS) && !defined(NO_MMAP)
+
+#define MAX_SCORE_WORKERS 16
+#define SCORE_MISMATCH 111
+
+/*
+ * Each worker builds its own source index. Only sources that pass the
+ * size test for some destination need a histogram. Keep the per-source
+ * scores until we know whether any pair in the row can win.
+ */
+struct indexed_scores {
+	struct rename_span_index *spans;
+	/* Indexed lazily, on the first destination of a compatible size. */
+	unsigned char *ready;
+	/* Matched bytes and score denominator, zero for ineligible pairs. */
+	unsigned long *copied, *larger;
+	int *scores;
+	/* Total remaining source bytes this worker can index. */
+	size_t budget;
+};
+
+static void indexed_scores_init(struct indexed_scores *ix)
+{
+	ix->budget = 16 * 1024 * 1024;
+	ix->spans = new_rename_span_index();
+	CALLOC_ARRAY(ix->ready, rename_src_nr);
+	ALLOC_ARRAY(ix->larger, rename_src_nr);
+	ALLOC_ARRAY(ix->copied, rename_src_nr);
+	ALLOC_ARRAY(ix->scores, rename_src_nr);
+}
+
+static void indexed_scores_release(struct indexed_scores *ix)
+{
+	free_rename_span_index(ix->spans);
+	free(ix->copied);
+	free(ix->larger);
+	free(ix->scores);
+	free(ix->ready);
+}
+
+/*
+ * Return 1 if a row can win, 0 if it cannot, or -1 to retry serially.
+ * Match the size test and rounding in estimate_similarity(). Use the
+ * ordinary filespec attribute lookup for both text and binary inputs.
+ */
+static int indexed_scores_for(struct repository *r, struct indexed_scores *ix,
+			      struct diff_filespec *two, int minimum_score,
+			      int verify)
+{
+	struct diff_populate_filespec_options size = { .check_size_only = 1 };
+	struct diff_populate_filespec_options data = { 0 };
+	int i, disproved, any = 0, useful = 0;
+
+	MEMZERO_ARRAY(ix->scores, rename_src_nr);
+	if (!S_ISREG(two->mode))
+		return 0;
+	for (i = 0; i < rename_src_nr; i++) {
+		struct diff_filespec *one = rename_src[i].p->one;
+		unsigned long large, small;
+		ix->larger[i] = 0;
+		if (!S_ISREG(one->mode))
+			continue;
+		if (!one->oid_valid || !two->oid_valid ||
+		    (!one->cnt_data && diff_populate_filespec(r, one, &size)) ||
+		    (!two->cnt_data && diff_populate_filespec(r, two, &size)))
+			return -1;
+		large = one->size > two->size ? one->size : two->size;
+		small = one->size < two->size ? one->size : two->size;
+		if (!two->size ||
+		    large * (MAX_SCORE - minimum_score) < (large - small) * MAX_SCORE)
+			continue;
+		/* Bound speculative memory use across parallel workers. */
+		if (two->size > 32 * 1024 * 1024)
+			return -1;
+		if (!ix->ready[i]) {
+			if (one->size > ix->budget ||
+			    (!one->cnt_data && diff_populate_filespec(r, one, &data)))
+				return -1;
+			ix->budget -= one->size;
+			index_rename_source(r, ix->spans, one, i);
+			ix->ready[i] = 1;
+			diff_free_filespec_blob(one);
+		}
+		ix->larger[i] = large;
+		any = 1;
+	}
+	if (!any)
+		return 0;
+	if (!two->cnt_data && diff_populate_filespec(r, two, &data))
+		return -1;
+	MEMZERO_ARRAY(ix->copied, rename_src_nr);
+	disproved = count_rename_overlap(r, ix->spans, two, ix->copied,
+					  minimum_score, verify);
+	if (disproved && !verify)
+		return 0;
+	for (i = 0; i < rename_src_nr; i++) {
+		if (!ix->larger[i])
+			continue;
+		ix->scores[i] = (int)(ix->copied[i] * MAX_SCORE / ix->larger[i]);
+		if (ix->scores[i] >= minimum_score)
+			useful = 1;
+	}
+	if (disproved && useful)
+		_exit(SCORE_MISMATCH);
+	return useful;
+}
+
+/* Speculative readers must not run the parent's atexit handlers. */
+static NORETURN void cancel_score_worker(const char *msg UNUSED, va_list ap UNUSED)
+{
+	_exit(128);
+}
+
+/*
+ * The parent only consumes rows after all workers have exited cleanly.
+ * Mark completion separately to reject even an unexpected exit(0).
+ */
+struct score_results {
+	unsigned char done[MAX_SCORE_WORKERS];
+	struct diff_score rows[FLEX_ARRAY];
+};
+
+static int score_rows(struct repository *r, int threshold, int n,
+		      const int *row, struct diff_score *matrix,
+		      int verify, int id, int jobs, pid_t parent)
+{
+	struct diff_populate_filespec_options opt = { 0 };
+	struct indexed_scores ix = { 0 };
+	int chunk = (n + jobs - 1) / jobs;
+	int k;
+
+	/* Keep reads contiguous while distributing large scans in batches. */
+	if (chunk > 64)
+		chunk = 64;
+	indexed_scores_init(&ix);
+	for (k = id * chunk; k < n; ) {
+		int index = row[k], j, useful;
+		struct diff_filespec *orig = rename_dst[index].p->two;
+		struct diff_filespec two = *orig;
+		struct diff_score *m = matrix + k * NUM_CANDIDATE_PER_DST;
+
+		if (!(k % chunk) && getppid() != parent)
+			return -1;
+		/*
+		 * Avoid dirtying the parent's entire pool in every child.
+		 * Borrow data and histograms left over from basename matching.
+		 */
+		two.should_free = two.should_munmap = 0;
+		useful = indexed_scores_for(r, &ix, &two, threshold, verify);
+		if (useful < 0)
+			return -1;
+
+		for (j = 0; j < NUM_CANDIDATE_PER_DST; j++)
+			m[j].dst = -1;
+
+		/*
+		 * Fill all four slots in source order, even for weak pairs.
+		 * Intermediate scores can influence the order of ties.
+		 */
+		if (useful || verify) {
+			for (j = 0; j < rename_src_nr; j++) {
+				struct diff_filespec *one = rename_src[j].p->one;
+				struct diff_score s = { .dst = index, .src = j };
+
+				if (verify && estimate_similarity(r, one, &two, threshold,
+								  &opt) != ix.scores[j])
+					_exit(SCORE_MISMATCH);
+				s.score = ix.scores[j];
+				s.name_score = basename_same(one, &two);
+				record_if_better(m, &s);
+			}
+		}
+		if (orig->cnt_data)
+			two.cnt_data = NULL;
+		diff_free_filespec_data(&two);
+		if (!(++k % chunk))
+			k += (jobs - 1) * chunk;
+	}
+	indexed_scores_release(&ix);
+	return 0;
+}
+
+/*
+ * Exhaustive scoring has no cross-destination dependencies until the
+ * global stable sort. Parallel workers only own disjoint matrix rows.
+ * Publishing worker results in completion order would change tied scores.
+ */
+static int score_matrix(struct diff_options *opt, int threshold, int n,
+			struct diff_score *mx)
+{
+	struct score_results *scores;
+	pid_t parent = getpid(), pids[MAX_SCORE_WORKERS];
+	int started = 0, failed = 0, bad_score = 0;
+	FILE *diagnostics;
+	struct stat st;
+	int jobs = opt->rename_search_workers;
+	int i, k = 0, verify, *row;
+	size_t bytes;
+
+	if (jobs <= 0 || jobs > MAX_SCORE_WORKERS || opt->show_rename_progress ||
+	    threshold <= 0 || threshold >= MAX_SCORE ||
+	    rename_src_nr > 512 || n > INT_MAX / NUM_CANDIDATE_PER_DST)
+		return -1;
+	if (jobs > n)
+		jobs = n;
+	verify = git_env_bool("GIT_TEST_ORT_SCORE_CHECK", 0);
+	bytes = st_add(sizeof(*scores),
+		       st_mult(n, NUM_CANDIDATE_PER_DST * sizeof(*mx)));
+	row = malloc(st_mult(n, sizeof(*row)));
+	if (!row)
+		goto retry;
+	for (i = 0; i < rename_dst_nr; i++) {
+		if (rename_dst[i].is_rename)
+			continue;
+		if (k == n)
+			goto retry;
+		row[k++] = i;
+	}
+	if (k != n)
+		goto retry;
+
+	/*
+	 * Even a single row needs isolation. A speculative allocation
+	 * failure must return to the ordinary scorer without flushing
+	 * buffered merge-tree records or running cleanup in the caller.
+	 */
+	diagnostics = tmpfile();
+	if (!diagnostics)
+		goto retry;
+	scores = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+		      MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (scores == MAP_FAILED) {
+		fclose(diagnostics);
+		goto retry;
+	}
+	for (i = 0; i < jobs; i++) {
+		pids[i] = fork();
+		if (pids[i] < 0) {
+			failed = 1;
+			break;
+		}
+		if (!pids[i]) {
+			set_die_routine(cancel_score_worker);
+			set_error_routine(cancel_score_worker);
+			set_warn_routine(cancel_score_worker);
+			if (dup2(fileno(diagnostics), STDERR_FILENO) < 0)
+				_exit(1);
+			if (score_rows(opt->repo, threshold, n, row, scores->rows,
+				       verify, i, jobs, parent) ||
+			    fflush(stderr) || ferror(stderr))
+				_exit(1);
+			scores->done[i] = 1;
+			_exit(0);
+		}
+		started++;
+	}
+	for (i = 0; i < started; i++) {
+		int status;
+		pid_t pid;
+		do {
+			pid = waitpid(pids[i], &status, 0);
+		} while (pid < 0 && errno == EINTR);
+		if (pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status) ||
+		    !scores->done[i])
+			failed = 1;
+		if (verify && pid > 0 && WIFEXITED(status) &&
+		    WEXITSTATUS(status) == SCORE_MISMATCH)
+			bad_score = 1;
+	}
+	/*
+	 * Attribute parsing, for example, can emit extra warnings
+	 * when done in several processes. Retry serially so Git
+	 * alone emits any diagnostics in the original order.
+	 */
+	if (fstat(fileno(diagnostics), &st) || st.st_size)
+		failed = 1;
+	if (fclose(diagnostics))
+		failed = 1;
+	if (bad_score)
+		die("indexed similarity disagreed with estimate_similarity");
+	if (failed) {
+		munmap(scores, bytes);
+		goto retry;
+	}
+
+	/*
+	 * find_renames() stops at the first below-threshold score. Drop
+	 * only entire unusable rows and preserve the order of every other
+	 * row in the input to STABLE_QSORT().
+	 */
+	for (i = 0; i < rename_src_nr; i++)
+		diff_free_filespec_blob(rename_src[i].p->one);
+	for (i = k = 0; i < n; i++) {
+		struct diff_score *m = scores->rows + i * NUM_CANDIDATE_PER_DST;
+		int j;
+
+		diff_free_filespec_blob(rename_dst[row[i]].p->two);
+		for (j = 0; j < NUM_CANDIDATE_PER_DST; j++)
+			if (m[j].dst >= 0 && m[j].score >= threshold)
+				break;
+		if (j == NUM_CANDIDATE_PER_DST)
+			continue;
+		COPY_ARRAY(mx + k * NUM_CANDIDATE_PER_DST, m, NUM_CANDIDATE_PER_DST);
+		k++;
+	}
+	munmap(scores, bytes);
+	free(row);
+	trace2_data_intmax("diff", opt->repo, "score/sources", rename_src_nr);
+	trace2_data_intmax("diff", opt->repo, "score/rows", n);
+	trace2_data_intmax("diff", opt->repo, "score/survivors", k);
+	trace2_data_intmax("diff", opt->repo, "score/workers", jobs);
+	trace2_data_intmax("diff", opt->repo, "score/verify", verify);
+	return k;
+
+retry:
+	free(row);
+	trace2_data_intmax("diff", opt->repo, "score/retry", 1);
+	return -1;
+}
+
+#else
+static int score_matrix(struct diff_options *opt UNUSED, int threshold UNUSED,
+			int n UNUSED, struct diff_score *mx UNUSED)
+{
+	return -1;
+}
+#endif
+
 /*
  * Returns:
  * 0 if we are under the limit;
@@ -1580,6 +1910,12 @@ void diffcore_rename_extended(struct diff_options *options,
 	}
 
 	CALLOC_ARRAY(mx, st_mult(NUM_CANDIDATE_PER_DST, num_destinations));
+	if (options->rename_search_workers && relevant_sources &&
+	    !want_copies && !break_idx && !skip_unmodified) {
+		dst_cnt = score_matrix(options, minimum_score, num_destinations, mx);
+		if (dst_cnt >= 0)
+			goto assign;
+	}
 	for (dst_cnt = i = 0; i < rename_dst_nr; i++) {
 		struct diff_filespec *two = rename_dst[i].p->two;
 		struct diff_score *m;
@@ -1622,6 +1958,7 @@ void diffcore_rename_extended(struct diff_options *options,
 	}
 	stop_progress(&progress);
 
+assign:
 	/* cost matrix sorted by most to least similar pair */
 	STABLE_QSORT(mx, dst_cnt * NUM_CANDIDATE_PER_DST, score_compare);
 

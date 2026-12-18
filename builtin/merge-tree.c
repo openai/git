@@ -708,6 +708,9 @@ int cmd_merge_tree(int argc,
 		if (parse_merge_opt(&o.merge_options, xopts.v[x]))
 			die(_("unknown strategy option: -X%s"), xopts.v[x]);
 
+	o.merge_options.rename_search_workers =
+		read_worker_count("merge.renamesearchworkers");
+
 	/* Handle --stdin */
 	if (o.use_stdin) {
 		struct strbuf buf = STRBUF_INIT;
