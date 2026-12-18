@@ -32,15 +32,29 @@ enum {
 	SHA1_SIMD_SHA_AVX512
 };
 
+static inline int sha1_ssse3_available(unsigned *ecx)
+{
+	const unsigned required = bit_SSE3 | bit_SSSE3;
+	unsigned a, b, d;
+
+	return __get_cpuid(1, &a, &b, ecx, &d) && (*ecx & required) == required;
+}
+
+static inline int sha1_filter_simd_available(void)
+{
+	unsigned ecx;
+
+	return sha1_ssse3_available(&ecx);
+}
+
 static inline int sha1_simd_probe(void)
 {
-	const unsigned simd = bit_SSE3 | bit_SSSE3;
 	const unsigned avx = bit_SSE4_1 | bit_SSE4_2 | bit_POPCNT |
 			     bit_XSAVE | bit_OSXSAVE | bit_AVX;
 	const unsigned wide = bit_AVX512F | bit_AVX512VL;
 	unsigned a, b, c, d, ecx, xcr0;
 
-	if (!__get_cpuid(1, &a, &b, &ecx, &d) || (ecx & simd) != simd ||
+	if (!sha1_ssse3_available(&ecx) ||
 	    !__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(b & bit_SHA))
 		return 0;
 	if ((ecx & avx) != avx || !(b & bit_AVX2))
@@ -128,6 +142,7 @@ SHA1_SIMD_INLINE __m128i sha1_rounds4(__m128i abcd, __m128i ew, unsigned t)
 #if defined(HWCAP_ASIMD) && defined(HWCAP_SHA1) && defined(HWCAP_SHA2) && \
 	(!defined(SHA1_ARM_NEEDS_CRYPTO) || (defined(HWCAP_AES) && defined(HWCAP_PMULL)))
 #define SHA1_HW_ARM64
+#define SHA1_ARM_HWCAP
 static inline int sha1_simd_probe(void)
 {
 	unsigned long required = HWCAP_ASIMD | HWCAP_SHA1 | HWCAP_SHA2;
@@ -159,6 +174,15 @@ static inline int sha1_simd_probe(void)
 
 #ifdef SHA1_HW_ARM64
 #include <arm_neon.h>
+
+static inline int sha1_filter_simd_available(void)
+{
+#ifdef SHA1_ARM_HWCAP
+	return !!(getauxval(AT_HWCAP) & HWCAP_ASIMD);
+#else
+	return 1;
+#endif
+}
 
 SHA1_SIMD_INLINE uint32x4_t sha1_load4(const unsigned char *p)
 {

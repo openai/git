@@ -5,6 +5,22 @@
 
 . ${0%/*}/lib.sh
 
+cbmc_log=$(mktemp) || exit 1
+for arch in SHA1DC_X86 SHA1DC_ARM64
+do
+	cbmc -D"$arch" --little-endian --unwind 81 \
+		--unwindset ubc_finish.0:33 --unwinding-assertions \
+		--bounds-check --pointer-check --undefined-shift-check \
+		--signed-overflow-check --verbosity 4 \
+		sha1dc/tests/check-ubc.c sha1dc/ubc_check.c >"$cbmc_log" || {
+		sed '/: SUCCESS$/d' "$cbmc_log"
+		rm -f "$cbmc_log"
+		exit 1
+	}
+	grep -F "hardware filter matches the portable SHA1DC mask: SUCCESS" "$cbmc_log" || exit 1
+done
+rm -f "$cbmc_log"
+
 make coccicheck
 
 set +x

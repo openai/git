@@ -5,6 +5,7 @@
 #if defined(platform_SHA_IS_SHA1DC) && !defined(DC_SHA1_EXTERNAL) && !defined(DC_SHA1_SUBMODULE)
 #define TEST_SHA1DC
 #include "sha1dc/ubc_check.h"
+#include "sha1dc/sha1_hw.h"
 #endif
 
 static void check_hash_data(const void *data, size_t data_length,
@@ -44,6 +45,15 @@ static const uint32_t single_vector_seeds[] = {
 	111, 3404, 88, 6676, 566, 52, 99, 47428,
 	132, 456, 975, 47525, 27051, 720, 11653, 68881,
 };
+
+static uint32_t generate_block(unsigned char block[64], uint32_t seed)
+{
+	for (unsigned j = 0; j < 64; j++) {
+		seed = seed * 1664525u + 1013904223u;
+		block[j] = seed >> 24;
+	}
+	return seed;
+}
 #endif
 
 void test_hash__sha1dc_blocks(void)
@@ -51,6 +61,7 @@ void test_hash__sha1dc_blocks(void)
 #ifdef TEST_SHA1DC
 	SHA1_CTX ctx, reference;
 	unsigned char data[64 + 15];
+	unsigned char actual[20], expected[20];
 	uint32_t seed = 1;
 
 	SHA1DCInit(&ctx);
@@ -65,24 +76,143 @@ void test_hash__sha1dc_blocks(void)
 		if (i < ARRAY_SIZE(single_vector_seeds))
 			seed = single_vector_seeds[i];
 
-		for (unsigned j = 0; j < 64; j++) {
-			seed = seed * 1664525u + 1013904223u;
-			block[j] = seed >> 24;
-		}
-
+		seed = generate_block(block, seed);
 		SHA1DCUpdate(&reference, (const char *)block, 64);
 		SHA1DCUpdate(&ctx, (const char *)block, split);
 		SHA1DCUpdate(&ctx, (const char *)block + split, 64 - split);
 		cl_assert(!memcmp(ctx.ihv, reference.ihv, sizeof(ctx.ihv)));
-		cl_assert(!memcmp(ctx.m1, reference.m1, sizeof(ctx.m1)));
 		ubc_check(reference.m1, mask);
-		if (i < ARRAY_SIZE(single_vector_seeds))
+		if (i < ARRAY_SIZE(single_vector_seeds)) {
+			SHA1_CTX portable;
+
 			cl_assert(mask[0] == ((uint32_t)1 << i));
-		if (mask[0]) {
-			cl_assert(!memcmp(ctx.states[58], reference.states[58], sizeof(ctx.states[58])));
-			cl_assert(!memcmp(ctx.states[65], reference.states[65], sizeof(ctx.states[65])));
+			SHA1DCInit(&portable);
+			SHA1DCSetDetectReducedRoundCollision(&portable, 1);
+			SHA1DCUpdate(&portable, (const char *)block, 64);
+			for (unsigned j = 0; j < ARRAY_SIZE(portable.m2); j++)
+				cl_assert_equal_u(reference.m1[j] ^ sha1_dvs[i].dm[j],
+						  portable.m2[j]);
+		}
+#ifdef SHA1DC_HW
+		if (sha1_hw_supported())
+			sha1_order_schedule(reference.m1);
+#endif
+		cl_assert(!memcmp(ctx.m1, reference.m1, sizeof(ctx.m1)));
+	}
+	cl_assert(!SHA1DCFinal(actual, &ctx));
+	cl_assert(!SHA1DCFinal(expected, &reference));
+	cl_assert(!memcmp(actual, expected, sizeof(actual)));
+#else
+	cl_skip();
+#endif
+}
+
+#ifdef SHA1DC_HW
+SHA1_SIMD_TARGET
+static uint32_t compress_block(SHA1_CTX *ctx, const unsigned char *block,
+			       struct sha1_block_state *s)
+{
+	uint32_t mask;
+
+	SHA1DCInit(ctx);
+	sha1_load_ihv(ctx, s);
+	mask = sha1_hw_compress(ctx, block, s);
+	sha1_store_ihv(ctx, s);
+	return mask;
+}
+
+SHA1_SIMD_TARGET
+static int recompress_block(const SHA1_CTX *ctx, const dv_info_t *dv,
+			    struct sha1_block_state *s)
+{
+	sha1_load_ihv(ctx, s);
+	return sha1_hw_recompress(ctx, dv, s);
+}
+#endif
+
+void test_hash__sha1dc_vectors(void)
+{
+#ifdef SHA1DC_HW
+	SHA1_CTX ctx, ref;
+	struct sha1_block_state state;
+	uint32_t words[16], mask[DVMASKSIZE];
+	unsigned char block[64];
+
+	if (!sha1_simd_probe())
+		cl_skip();
+	cl_assert(sha1_hw_supported());
+
+	for (unsigned i = 0; i < ARRAY_SIZE(single_vector_seeds); i++) {
+		generate_block(block, single_vector_seeds[i]);
+		SHA1DCInit(&ref);
+		SHA1DCSetDetectReducedRoundCollision(&ref, 1);
+		SHA1DCUpdate(&ref, (const char *)block, sizeof(block));
+		ubc_check(ref.m1, mask);
+		cl_assert_equal_u(mask[0], (uint32_t)1 << i);
+
+		/* Only the portable compressor writes the round-58 checkpoint. */
+		SHA1DCInit(&ctx);
+		ctx.states[58][0] = ~ref.states[58][0];
+		SHA1DCUpdate(&ctx, (const char *)block, sizeof(block));
+		cl_assert_equal_u(ctx.states[58][0], ~ref.states[58][0]);
+		cl_assert(!memcmp(ctx.ihv, ref.ihv, sizeof(ctx.ihv)));
+		cl_assert_equal_u(mask[0], compress_block(&ctx, block, &state));
+
+		for (unsigned j = 0; j < ARRAY_SIZE(words); j++)
+			words[j] = htonl(ref.m2[j]);
+		sha1_compression_states(ref.ihv2, words, ref.m1, ref.states);
+		cl_assert(!memcmp(ref.m1, ref.m2, sizeof(ref.m1)));
+		memcpy(ctx.ihv, ref.ihv2, sizeof(ctx.ihv));
+		cl_assert(recompress_block(&ctx, &sha1_dvs[i], &state));
+		for (unsigned j = 0; j < 160; j++) {
+			ctx.ihv[j / 32] ^= (uint32_t)1 << (j % 32);
+			cl_assert(!recompress_block(&ctx, &sha1_dvs[i], &state));
+			ctx.ihv[j / 32] ^= (uint32_t)1 << (j % 32);
+		}
+
+		for (unsigned j = 0; j < 512; j++) {
+			block[j / 8] ^= 1u << (j % 8);
+			memcpy(words, block, sizeof(words));
+			SHA1DCInit(&ref);
+			sha1_compression_states(ref.ihv, words, ref.m1, ref.states);
+			ubc_check(ref.m1, mask);
+			cl_assert_equal_u(mask[0], compress_block(&ctx, block, &state));
+			cl_assert(!memcmp(ctx.ihv, ref.ihv, sizeof(ctx.ihv)));
+			block[j / 8] ^= 1u << (j % 8);
 		}
 	}
+#else
+	cl_skip();
+#endif
+}
+
+void test_hash__sha1dc_safe_hash(void)
+{
+#ifdef TEST_SHA1DC
+	/* Resume t/t0013/sha-mbles-1.bin at byte 576 and append a zero block. */
+	static const uint32_t prefix[] = {
+		0x72d42d69, 0xa661589d, 0x73fc2017, 0x3d1dce01, 0x4c7813bc
+	};
+	static const char blocks[128] =
+		"\x4d\x41\xfd\xd9\x5c\xf2\x45\x96\x64\xa2\xad\x03\x2d\x1d\xa6\x0a"
+		"\x73\x26\x40\x75\xd7\xf1\xe0\xd6\xc1\x40\x3a\xe7\xa0\xd8\x61\xdf"
+		"\x3f\xe5\x70\x71\x88\xdd\x5e\x07\xd1\x58\x9b\x9f\x8b\x66\x30\x55"
+		"\x3f\x8f\xc3\x52\xb3\xe0\xc2\x7d\xa8\x0b\xdd\xba\x4c\x64\x02\x0d";
+	SHA1_CTX ctx = { 0 }, reference;
+
+	SHA1DCInit(&ctx);
+	SHA1DCSetSafeHash(&ctx, 1);
+	ctx.total = 576;
+	memcpy(ctx.ihv, prefix, sizeof(prefix));
+	reference = ctx;
+	SHA1DCSetUseUBC(&reference, 0);
+
+	SHA1DCUpdate(&ctx, blocks, sizeof(blocks));
+	SHA1DCUpdate(&reference, blocks, sizeof(blocks));
+	cl_assert(reference.found_collision);
+	cl_assert(ctx.found_collision);
+	for (size_t i = 0; i < ARRAY_SIZE(ctx.ihv); i++)
+		cl_assert_equal_u(reference.ihv[i], ctx.ihv[i]);
 #else
 	cl_skip();
 #endif
