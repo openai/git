@@ -233,6 +233,34 @@ void diff_debug_queue(const char *, struct diff_queue_struct *);
 #define diff_debug_queue(a,b) do { /* nothing */ } while (0)
 #endif
 
+/*
+ * During merge-ort's optional deletion probe, index regular source blobs
+ * from the merge base. A NULL index requires ordinary rename detection.
+ * ort_proof_excludes() returns 1 for a proven nonmatch, 0 for a possible
+ * match and -1 for incomplete evidence. Treat the latter two alike.
+ */
+struct ort_proof_index;
+struct ort_proof_index *ort_proof_index_new(struct repository *r,
+					    const struct object_id *sources,
+					    size_t nr, int threshold);
+int ort_proof_excludes(struct ort_proof_index *idx, const struct object_id *dst);
+void ort_proof_index_free(struct ort_proof_index *idx);
+
+/* The rename matcher can reuse a fixed source index across destinations. */
+struct rename_span_index;
+struct rename_span_index *new_rename_span_index(void);
+void index_rename_source(struct repository *r, struct rename_span_index *index,
+			 struct diff_filespec *one, int src);
+/*
+ * Accumulate matched bytes in a zeroed array indexed by source. Return
+ * nonzero when the entire row is below threshold. Only verification
+ * mode guarantees complete counts for a rejected row.
+ */
+int count_rename_overlap(struct repository *r, struct rename_span_index *index,
+			 struct diff_filespec *two, unsigned long *copied,
+			 int threshold, int verify);
+void free_rename_span_index(struct rename_span_index *index);
+
 int diffcore_count_changes(struct repository *r,
 			   struct diff_filespec *src,
 			   struct diff_filespec *dst,

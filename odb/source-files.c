@@ -90,6 +90,16 @@ static enum odb_read_status odb_source_files_read_object_info(struct odb_source 
 	if (!ret_packed)
 		return 0;
 
+	/*
+	 * A scan backed by packed alternates can otherwise issue a failed
+	 * open for every object in each preceding store. Keep source order
+	 * and read cached hits normally. There is no benefit to listing
+	 * directories in the last store for a complete repository.
+	 */
+	if ((flags & OBJECT_INFO_QUICK_ALTERNATES) && source->next &&
+	    !odb_source_loose_cached(files->loose, oid))
+		return ret_packed;
+
 	ret_loose = odb_source_read_object_info(&files->loose->base, oid, oi, flags,
 						ret_packed == ODB_READ_NOT_FOUND ? errmsg : NULL);
 	if (!ret_loose)
