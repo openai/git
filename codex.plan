@@ -35,6 +35,7 @@
 	topic = refs/heads/dr/codex/stash-reuse-cache-tree
 	topic = refs/heads/af/codex/required-push-negotiation
 	topic = refs/heads/sl/codex/sha1dc-hardware
+	topic = refs/heads/sl/codex/sha1dc-detection
 
 [branch "tb/codex/automation"]
 	remote = .
@@ -266,3 +267,10 @@
 	source-tip = 36bdb880909eeed539223b44e3e7cb01e007c5e1
 	source-base = 64f7bb70646c7f6474db4f4d88a5a4c6ec971de1
 	merge = refs/heads/sl/codex/posix-pack-performance
+
+[branch "sl/codex/sha1dc-detection"]
+	remote = .
+	source-ref = refs/heads/sl/codex/sha1dc-detection
+	source-tip = cd8d8c7ceb49d30f72b4b503a00553e963de38c9
+	source-base = 36bdb880909eeed539223b44e3e7cb01e007c5e1
+	merge = refs/heads/sl/codex/sha1dc-hardware
