@@ -2,6 +2,11 @@
 #include "hex.h"
 #include "strbuf.h"
 
+#if defined(platform_SHA_IS_SHA1DC) && !defined(DC_SHA1_EXTERNAL) && !defined(DC_SHA1_SUBMODULE)
+#define TEST_SHA1DC
+#include "sha1dc/ubc_check.h"
+#endif
+
 static void check_hash_data(const void *data, size_t data_length,
 			    const char *expected_hashes[])
 {
@@ -31,6 +36,57 @@ static void check_hash_data(const void *data, size_t data_length,
 		const char *expected_hashes[] = { expected_sha1, expected_sha256 }; \
 		check_hash_data(literal, (sizeof(literal) - 1), expected_hashes); \
 	} while (0)
+
+#ifdef TEST_SHA1DC
+static const uint32_t single_vector_seeds[] = {
+	2733, 9960, 1134, 296, 351, 3504, 332, 6782,
+	101, 25241, 313, 18479, 433, 32739, 817, 101717,
+	111, 3404, 88, 6676, 566, 52, 99, 47428,
+	132, 456, 975, 47525, 27051, 720, 11653, 68881,
+};
+#endif
+
+void test_hash__sha1dc_blocks(void)
+{
+#ifdef TEST_SHA1DC
+	SHA1_CTX ctx, reference;
+	unsigned char data[64 + 15];
+	uint32_t seed = 1;
+
+	SHA1DCInit(&ctx);
+	SHA1DCInit(&reference);
+	SHA1DCSetUseUBC(&reference, 0);
+
+	for (unsigned i = 0; i < 256; i++) {
+		unsigned char *block = data + (i % 16);
+		size_t split = i < 16 ? 0 : i % 64;
+		uint32_t mask[DVMASKSIZE];
+
+		if (i < ARRAY_SIZE(single_vector_seeds))
+			seed = single_vector_seeds[i];
+
+		for (unsigned j = 0; j < 64; j++) {
+			seed = seed * 1664525u + 1013904223u;
+			block[j] = seed >> 24;
+		}
+
+		SHA1DCUpdate(&reference, (const char *)block, 64);
+		SHA1DCUpdate(&ctx, (const char *)block, split);
+		SHA1DCUpdate(&ctx, (const char *)block + split, 64 - split);
+		cl_assert(!memcmp(ctx.ihv, reference.ihv, sizeof(ctx.ihv)));
+		cl_assert(!memcmp(ctx.m1, reference.m1, sizeof(ctx.m1)));
+		ubc_check(reference.m1, mask);
+		if (i < ARRAY_SIZE(single_vector_seeds))
+			cl_assert(mask[0] == ((uint32_t)1 << i));
+		if (mask[0]) {
+			cl_assert(!memcmp(ctx.states[58], reference.states[58], sizeof(ctx.states[58])));
+			cl_assert(!memcmp(ctx.states[65], reference.states[65], sizeof(ctx.states[65])));
+		}
+	}
+#else
+	cl_skip();
+#endif
+}
 
 void test_hash__empty_string(void)
 {
@@ -111,33 +167,34 @@ void test_hash__zero_tree_literal(void)
 void test_hash__block_sha1_checksums(void)
 {
 #ifdef SHA1_BLK_UNSAFE
-	unsigned char data[257], expect[GIT_SHA1_RAWSZ], actual[GIT_SHA1_RAWSZ];
+	unsigned char data[1024], expect[GIT_SHA1_RAWSZ], actual[GIT_SHA1_RAWSZ];
 
 	for (size_t i = 0; i < sizeof(data); i++)
-		data[i] = (unsigned char)i;
+		data[i] = i % 251;
 
-	/* Cover both padding boundaries, unaligned blocks and partial updates. */
-	for (size_t len = 0; len < sizeof(data); len++) {
+	for (size_t len = 0; len <= sizeof(data); len++) {
+		const unsigned char *buf = data + sizeof(data) - len;
 		struct git_hash_ctx primary;
-		blk_SHA_CTX ctx, portable;
+		blk_SHA_CTX start = { 0 };
 		size_t split = len / 3;
+		int preferred;
 
 		git_hash_init(&primary, &hash_algos[GIT_HASH_SHA1]);
-		git_hash_update(&primary, data + 1, len);
+		git_hash_update(&primary, buf, len);
 		git_hash_final(expect, &primary);
 
-		blk_SHA1_Init(&ctx);
-		blk_SHA1_Update(&ctx, data + 1, split);
-		portable = ctx;
-		portable.use_hw = 0;
+		blk_SHA1_Init(&start);
+		preferred = start.use_hw;
+		start.use_hw = 0;
+		blk_SHA1_Update(&start, buf, split);
+		for (int hw = 0; hw <= preferred; hw++) {
+			blk_SHA_CTX ctx = start;
 
-		blk_SHA1_Update(&ctx, data + 1 + split, len - split);
-		blk_SHA1_Final(actual, &ctx);
-		cl_assert(!memcmp(expect, actual, sizeof(expect)));
-
-		blk_SHA1_Update(&portable, data + 1 + split, len - split);
-		blk_SHA1_Final(actual, &portable);
-		cl_assert(!memcmp(expect, actual, sizeof(expect)));
+			ctx.use_hw = hw;
+			blk_SHA1_Update(&ctx, buf + split, len - split);
+			blk_SHA1_Final(actual, &ctx);
+			cl_assert(!memcmp(expect, actual, sizeof(expect)));
+		}
 	}
 #else
 	cl_skip();

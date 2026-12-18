@@ -34,6 +34,9 @@ endif
 
 ifeq ("$(OPENAI_PROFILE_FORMAT)","LLVM")
 ifeq ("$(OPENAI_PROFILE)","GEN")
+ifneq (,$(filter %ARM64,$(MSYSTEM)))
+sha1dc/sha1.o: EXTRA_CPPFLAGS += -include .github/workflows/codex-pgo-sha1.h
+endif
 	BASIC_CFLAGS += -fprofile-instr-generate=$(OPENAI_PROFILE_RAW)
 	BASIC_CFLAGS += -DNO_NORETURN=1
 	export CCACHE_DISABLE = t

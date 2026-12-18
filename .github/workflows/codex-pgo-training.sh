@@ -55,6 +55,6 @@ printf 'new\n' >"$repo/untracked/file"
 "$git_bin" -C "$repo" rev-list --objects --all >/dev/null
 "$git_bin" -C "$repo" for-each-ref --format='%(refname) %(objectname)' >/dev/null
 "$git_bin" -C "$repo" repack -ad
-"$git_bin" clone --quiet --no-local "$repo" "$clone"
+GIT_PGO_PORTABLE_SHA1=1 "$git_bin" clone --quiet --no-local "$repo" "$clone"
 "$git_bin" -C "$clone" status --porcelain=v2 --branch >/dev/null
 "$git_bin" -C "$clone" fetch --quiet "$repo"
